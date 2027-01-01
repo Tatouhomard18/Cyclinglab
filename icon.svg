@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#070b14" />
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="#38bdf8" stroke-width="18" opacity="0.35" />
+  <path d="M84 328 L168 328 L216 172 L286 364 L344 236 L388 272 L428 272" fill="none" stroke="#38bdf8" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="388" cy="272" r="20" fill="#a855f7" />
+  <text x="256" y="438" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-weight="900" font-size="68" fill="#f8fafc" letter-spacing="4">CP/W'</text>
+</svg>
