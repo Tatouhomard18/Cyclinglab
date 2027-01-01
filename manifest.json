@@ -1,0 +1,19 @@
+{
+  "name": "CyclingLab — Hub Physiologique FTMS",
+  "short_name": "CyclingLab",
+  "description": "Entraînement cycliste CP/W', Mini-LSCT, durabilité et autorégulation FTMS en local.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#070b14",
+  "theme_color": "#070b14",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
