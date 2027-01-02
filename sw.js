@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cyclinglab-pwa-v2';
+const CACHE_NAME = 'cyclinglab-pwa-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -9,7 +9,8 @@ const ASSETS = [
   './hub-charts.js',
   './fit-importer.js',
   './ui-help.js',
-  './onboarding.js'
+  './onboarding.js',
+  './calibration.js'
 ];
 
 self.addEventListener('install', (e) => {
