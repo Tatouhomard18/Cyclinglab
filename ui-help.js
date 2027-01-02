@@ -214,4 +214,397 @@
     },
     cp_wprime: {
       title: 'Puissance Critique (CP) & Réserve W’',
-      subtitle
+      subtitle: 'Plus précis que la FTP seule',
+      plain: 'CP est la puissance maximale que ton métabolisme aérobie peut stabiliser. W’ (en Joules) est ta réserve d’énergie utilisable au-dessus de CP.',
+      interpret: 'Deux cyclistes à 270 W de CP peuvent avoir un W’ très différent (ex. 14 kJ vs 26 kJ) : leurs intervalles 30/30 ne doivent pas être calibrés pareil.',
+      action: 'Sert de référence unique pour dimensionner tes 3 zones, tes blocs supra-seuil et ta jauge W’bal.'
+    },
+    lt1: {
+      title: 'Premier seuil (LT1 / Endurance)',
+      subtitle: 'Plafond de la Zone 1',
+      plain: 'Intensité sous laquelle l’effort reste purement aérobie et répétable longtemps sans accumuler de fatigue métabolique importante.',
+      interpret: 'Initialisé par défaut autour de 78 % de CP, puis affinable grâce au découplage cardiaque sur tes sorties longues.',
+      action: 'Fixe le plafond de tes sorties d’endurance Z1 et déclenche les alertes de dérive cardiaque.'
+    },
+    kappa: {
+      title: 'Coefficient de reconstitution W’ (Kappa)',
+      subtitle: 'Paramètre avancé · Par défaut 1,00',
+      plain: 'Ajuste la vitesse à laquelle le modèle estime que ta réserve anaérobie W’ se recharge pendant les récupérations entre intervalles.',
+      interpret: 'Si tu récupères toujours plus vite que prévu par la jauge W’bal, monte légèrement (1,05–1,15). Si tu plafonnes plus tôt, descends (0,85–0,95).',
+      action: 'Laisse-le à 1,00 au départ ; ajuste-le seulement après plusieurs séances d’intervalles Z3 observées.'
+    },
+    ols_calibration: {
+      title: 'Calibration CP / W’ par régression (OLS)',
+      subtitle: 'Calcul mathématique à partir de 2 à 3 efforts max',
+      plain: 'Calcule ta CP et ton W’ exacts à partir d’au moins deux efforts maximaux espacés d’au moins 7 minutes (ex. un 3 min et un 12 min à bloc).',
+      interpret: 'L’appli rejette automatiquement le calcul si les données ne sont pas cohérentes (R² < 0,98 ou W’ irréaliste) pour éviter des zones fausses.',
+      action: 'Une fois validé, clique sur « Appliquer au profil » pour mettre à jour tes zones et archiver l’historique de progression.'
+    }
+  };
+
+  /* ==========================================================================
+     2. POPOVER TACTILE (Desktop intelligent / Mobile Bottom-Sheet)
+     ========================================================================== */
+  let backdropEl = null;
+  let popoverEl = null;
+  let activeTrigger = null;
+
+  function ensurePopoverDom() {
+    if (popoverEl) return;
+
+    backdropEl = document.createElement('div');
+    backdropEl.className = 'help-backdrop';
+    backdropEl.addEventListener('click', closePopover);
+
+    popoverEl = document.createElement('div');
+    popoverEl.className = 'help-popover';
+    popoverEl.setAttribute('role', 'dialog');
+    popoverEl.setAttribute('aria-modal', 'true');
+
+    document.body.appendChild(backdropEl);
+    document.body.appendChild(popoverEl);
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closePopover();
+        closeTour();
+      }
+    });
+    window.addEventListener('resize', () => {
+      if (activeTrigger && popoverEl.classList.contains('open')) {
+        positionPopover(activeTrigger);
+      }
+    });
+  }
+
+  function openPopover(key, triggerEl) {
+    const entry = HELP_DICTIONARY[key];
+    if (!entry) return;
+    ensurePopoverDom();
+
+    popoverEl.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'help-pop-head';
+
+    const titleWrap = document.createElement('div');
+    const titleEl = document.createElement('div');
+    titleEl.className = 'help-pop-title';
+    titleEl.textContent = entry.title;
+    titleWrap.appendChild(titleEl);
+
+    if (entry.subtitle) {
+      const subEl = document.createElement('div');
+      subEl.className = 'help-pop-sub';
+      subEl.textContent = entry.subtitle;
+      titleWrap.appendChild(subEl);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'help-pop-close';
+    closeBtn.setAttribute('aria-label', 'Fermer l’aide');
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', closePopover);
+
+    head.appendChild(titleWrap);
+    head.appendChild(closeBtn);
+    popoverEl.appendChild(head);
+
+    const buildSection = (label, text, extraClass = '') => {
+      const sec = document.createElement('div');
+      sec.className = `help-section ${extraClass}`.trim();
+      const lbl = document.createElement('div');
+      lbl.className = 'help-section-label';
+      lbl.textContent = label;
+      const body = document.createElement('div');
+      body.className = 'help-section-body';
+      body.textContent = text;
+      sec.appendChild(lbl);
+      sec.appendChild(body);
+      return sec;
+    };
+
+    popoverEl.appendChild(buildSection('En clair', entry.plain));
+    popoverEl.appendChild(buildSection('Comment l’interpréter', entry.interpret));
+    popoverEl.appendChild(buildSection('Ce que l’appli en fait', entry.action, 'action-box'));
+
+    activeTrigger = triggerEl || null;
+    backdropEl.classList.add('open');
+    popoverEl.classList.add('open');
+    positionPopover(activeTrigger);
+  }
+
+  function positionPopover(triggerEl) {
+    if (!popoverEl) return;
+    if (window.innerWidth <= 640 || !triggerEl) {
+      popoverEl.style.left = '';
+      popoverEl.style.top = '';
+      return;
+    }
+
+    const rect = triggerEl.getBoundingClientRect();
+    const popRect = popoverEl.getBoundingClientRect();
+    const margin = 12;
+
+    let left = rect.left + rect.width / 2 - popRect.width / 2;
+    left = Math.max(margin, Math.min(window.innerWidth - popRect.width - margin, left));
+
+    let top = rect.bottom + 10;
+    if (top + popRect.height > window.innerHeight - margin) {
+      top = Math.max(margin, rect.top - popRect.height - 10);
+    }
+
+    popoverEl.style.left = `${Math.round(left)}px`;
+    popoverEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function closePopover() {
+    if (backdropEl) backdropEl.classList.remove('open');
+    if (popoverEl) popoverEl.classList.remove('open');
+    activeTrigger = null;
+  }
+
+  /* ==========================================================================
+     3. VISITE GUIDÉE INTERACTIVE (SPOTLIGHT TOUR EN 5 ÉTAPES)
+     ========================================================================== */
+  const DEFAULT_TOUR_STEPS = [
+    {
+      tab: 'prep',
+      selector: '.header-right',
+      title: '1. Capteurs, écran allumé & mode d’affichage',
+      body: 'Connecte ici ton home trainer ou ton cardiofréquencemètre en Bluetooth, garde l’écran allumé pendant l’effort et bascule à tout moment entre le mode Essentiel (clair) et Expert (détaillé).'
+    },
+    {
+      tab: 'prep',
+      selector: '#tour-checkin-card',
+      title: '2. Ton check-in quotidien (15 secondes)',
+      body: 'Avant chaque séance, ajuste tes 4 curseurs (sommeil, jambes, stress, motivation). L’appli calcule ton score de forme Rd et passe au Vert, Orange ou Rouge pour adapter ton entraînement.'
+    },
+    {
+      tab: 'prep',
+      selector: '#tour-workout-card',
+      title: '3. Ta séance du jour calibrée sur mesure',
+      body: 'Choisis ta séance et ton temps disponible. Chaque bloc est calculé sur tes zones personnelles, avec l’option Mini-LSCT (11 min) pour mesurer objectivement tes progrès sans test maximal.'
+    },
+    {
+      tab: 'live',
+      selector: '#tour-live-main',
+      title: '4. Le Cockpit Live & l’autorégulation',
+      body: 'Gros chiffres lisibles à distance, jauge de réserve anaérobie W’bal et sécurité automatique si ta cadence chute ou si ton cœur dérive. Tout fonctionne aussi avec une ceinture cardio seule ou en Simulateur.'
+    },
+    {
+      tab: 'history',
+      selector: '#tour-history-main',
+      title: '5. Ton Hub de suivi 100 % local',
+      body: 'Glisse tes fichiers .FIT (Garmin, Zwift, Strava) pour visualiser ta courbe de durabilité, ta charge 42j/7j et tes tendances Mini-LSCT. Touche n’importe quel bouton « ? » pour obtenir une explication rapide.'
+    }
+  ];
+
+  let tourState = {
+    active: false,
+    steps: DEFAULT_TOUR_STEPS,
+    idx: 0,
+    onSwitchTab: null,
+    onFinish: null
+  };
+  let tourBackdrop = null;
+  let tourSpotlight = null;
+  let tourCard = null;
+
+  function ensureTourDom() {
+    if (tourCard) return;
+
+    tourBackdrop = document.createElement('div');
+    tourBackdrop.className = 'tour-backdrop';
+    tourBackdrop.addEventListener('click', closeTour);
+
+    tourSpotlight = document.createElement('div');
+    tourSpotlight.className = 'tour-spotlight';
+
+    tourCard = document.createElement('div');
+    tourCard.className = 'tour-card';
+    tourCard.setAttribute('role', 'dialog');
+    tourCard.setAttribute('aria-modal', 'true');
+
+    document.body.appendChild(tourBackdrop);
+    document.body.appendChild(tourSpotlight);
+    document.body.appendChild(tourCard);
+
+    window.addEventListener('resize', () => {
+      if (tourState.active) renderTourStep();
+    });
+  }
+
+  function startTour(options = {}) {
+    closePopover();
+    ensureTourDom();
+    tourState = {
+      active: true,
+      steps: options.steps || DEFAULT_TOUR_STEPS,
+      idx: 0,
+      onSwitchTab: options.onSwitchTab || null,
+      onFinish: options.onFinish || null
+    };
+    renderTourStep();
+  }
+
+  function renderTourStep() {
+    if (!tourState.active) return;
+    const step = tourState.steps[tourState.idx];
+    if (!step) { closeTour(true); return; }
+
+    if (step.tab && typeof tourState.onSwitchTab === 'function') {
+      tourState.onSwitchTab(step.tab);
+    }
+
+    // Laisse un frame pour le rendu après changement d'onglet
+    requestAnimationFrame(() => {
+      const target = step.selector ? document.querySelector(step.selector) : null;
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+
+      setTimeout(() => {
+        if (!tourState.active) return;
+        const rect = target ? target.getBoundingClientRect() : null;
+        const hasVisibleRect = rect && rect.width > 10 && rect.height > 10;
+
+        if (hasVisibleRect) {
+          tourBackdrop.classList.remove('open');
+          tourSpotlight.classList.add('open');
+          const pad = 6;
+          tourSpotlight.style.left = `${Math.max(4, rect.left - pad)}px`;
+          tourSpotlight.style.top = `${Math.max(4, rect.top - pad)}px`;
+          tourSpotlight.style.width = `${Math.min(window.innerWidth - 8, rect.width + pad * 2)}px`;
+          tourSpotlight.style.height = `${Math.min(window.innerHeight - 8, rect.height + pad * 2)}px`;
+        } else {
+          tourSpotlight.classList.remove('open');
+          tourBackdrop.classList.add('open');
+        }
+
+        const total = tourState.steps.length;
+        const isFirst = tourState.idx === 0;
+        const isLast = tourState.idx === total - 1;
+
+        tourCard.innerHTML = '';
+        const badge = document.createElement('div');
+        badge.className = 'tour-step-badge';
+        badge.textContent = `Visite guidée · Étape ${tourState.idx + 1} / ${total}`;
+
+        const h3 = document.createElement('h3');
+        h3.textContent = step.title;
+
+        const p = document.createElement('p');
+        p.textContent = step.body;
+
+        const actions = document.createElement('div');
+        actions.className = 'tour-actions';
+
+        const skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.className = 'btn btn-ghost btn-sm';
+        skipBtn.textContent = 'Passer';
+        skipBtn.addEventListener('click', () => closeTour(true));
+
+        const rightBtns = document.createElement('div');
+        rightBtns.className = 'btn-group';
+
+        if (!isFirst) {
+          const prevBtn = document.createElement('button');
+          prevBtn.type = 'button';
+          prevBtn.className = 'btn btn-ghost btn-sm';
+          prevBtn.textContent = 'Précédent';
+          prevBtn.addEventListener('click', () => {
+            tourState.idx--;
+            renderTourStep();
+          });
+          rightBtns.appendChild(prevBtn);
+        }
+
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = isLast ? 'btn btn-success btn-sm' : 'btn btn-primary btn-sm';
+        nextBtn.textContent = isLast ? 'Terminer' : 'Suivant';
+        nextBtn.addEventListener('click', () => {
+          if (isLast) closeTour(true);
+          else { tourState.idx++; renderTourStep(); }
+        });
+        rightBtns.appendChild(nextBtn);
+
+        actions.appendChild(skipBtn);
+        actions.appendChild(rightBtns);
+
+        tourCard.appendChild(badge);
+        tourCard.appendChild(h3);
+        tourCard.appendChild(p);
+        tourCard.appendChild(actions);
+        tourCard.classList.add('open');
+
+        // Positionnement intelligent de la carte au-dessus ou au-dessous de la cible
+        const cardRect = tourCard.getBoundingClientRect();
+        const margin = 12;
+        if (hasVisibleRect) {
+          let left = rect.left + rect.width / 2 - cardRect.width / 2;
+          left = Math.max(margin, Math.min(window.innerWidth - cardRect.width - margin, left));
+
+          let top = rect.bottom + 14;
+          if (top + cardRect.height > window.innerHeight - margin) {
+            top = rect.top - cardRect.height - 14;
+          }
+          if (top < margin) {
+            top = Math.max(margin, window.innerHeight - cardRect.height - margin);
+          }
+          tourCard.style.left = `${Math.round(left)}px`;
+          tourCard.style.top = `${Math.round(top)}px`;
+        } else {
+          tourCard.style.left = `${Math.round((window.innerWidth - cardRect.width) / 2)}px`;
+          tourCard.style.top = `${Math.round((window.innerHeight - cardRect.height) / 2)}px`;
+        }
+      }, 180);
+    });
+  }
+
+  function closeTour(completed = false) {
+    if (!tourState.active) return;
+    tourState.active = false;
+    if (tourBackdrop) tourBackdrop.classList.remove('open');
+    if (tourSpotlight) tourSpotlight.classList.remove('open');
+    if (tourCard) tourCard.classList.remove('open');
+    try { localStorage.setItem('cyclinglab_tour_done', '1'); } catch (_) {}
+    if (completed && typeof tourState.onFinish === 'function') {
+      tourState.onFinish();
+    }
+  }
+
+  /* ==========================================================================
+     4. INITIALISATION (délégation globale sur [data-help])
+     ========================================================================== */
+  let initialized = false;
+  function init() {
+    if (initialized) return;
+    initialized = true;
+
+    document.addEventListener('click', (e) => {
+      const trigger = e.target.closest('[data-help]');
+      if (!trigger) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const key = trigger.getAttribute('data-help');
+      if (activeTrigger === trigger && popoverEl && popoverEl.classList.contains('open')) {
+        closePopover();
+      } else {
+        openPopover(key, trigger);
+      }
+    });
+  }
+
+  return {
+    HELP_DICTIONARY,
+    init,
+    openPopover,
+    closePopover,
+    startTour,
+    closeTour
+  };
+});
