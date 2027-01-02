@@ -1206,9 +1206,14 @@
     const segs = [];
     for (const b of workout.blocks) {
       if (b.type === 'MINI_LSCT_WARMUP') {
+      segs.push({
+          label: b.label, domain: b.domain || 'Z1', durationSec: b.duration_s,
+          baseTargetWatts: b.targetWatts || 0, isRecovery: Boolean(b.isRecovery),
+          ftmsMode: b.ftmsMode || 'ERG', simGradePct: b.simGradePct ?? null,
+          calTag: b.calTag || null, cue: b.cue || null, targetCadenceRpm: b.targetCadenceRpm || null
+        });
+      } else if (b.type === 'MINI_LSCT_WARMUP') {
         segs.push({ label: 'Mini-LSCT · Palier 1 (55% CP)', domain: 'Z1', durationSec: 300, baseTargetWatts: b.stages[0].targetWatts, isRecovery: false, lsctPart: 'S1' });
-        segs.push({ label: 'Mini-LSCT · Palier 2 (75% CP)', domain: 'Z1', durationSec: 300, baseTargetWatts: b.stages[1].targetWatts, isRecovery: false, lsctPart: 'S2' });
-        segs.push({ label: 'Mini-LSCT · Repos passif 60s', domain: 'Z1', durationSec: 60, baseTargetWatts: 0, isRecovery: true, lsctPart: 'REST60', captureHrr60: true });
       } else if (b.type === 'WARMUP') {
         segs.push({ label: 'Échauffement', domain: 'Z1', durationSec: b.duration_s, baseTargetWatts: b.targetWatts, isRecovery: false });
       } else if (b.type === 'COOLDOWN') {
@@ -1330,6 +1335,9 @@
       }
       if (window.FitImporterModule) {
         this.fitImporter = new window.FitImporterModule.FitImporter(this.hub, CE);
+      }
+      if (window.CalibrationModule) {
+        window.CalibrationModule.init(this);
       }
 
       this._renderProfileForm();
@@ -1581,6 +1589,9 @@
       this._renderWorkoutPreview(this.currentAdapted);
       this._renderAdaptationCard(mmpList, lsctTests, metaList);
       this._renderHistoryTab(metaList, lsctTests, latestDyn, actual14dTidPct, mmpList, dynamics);
+      if (window.CalibrationModule) {
+        window.CalibrationModule.renderJourneyCard('calibration-journey-slot', this.profile); /* <<< AJOUT */
+      }
     },
 
     _renderReadinessBanner(dec) {
@@ -1824,7 +1835,11 @@
         workout: adapted.workout, segments: segs, segIdx: 0, segElapsed: 0, totalElapsed: 0, startIso: null,
         wbalTracker: new CE.WbalTracker(this.profile, 'differential'),
         autoReg: new CE.IntraSessionAutoregulator(this.profile, adapted.workout.autoregulation),
-        ergManualOffsetPct: 0, lastAutoregUndo: null, rpeTimer: null,
+        wbalTracker: new CE.WbalTracker(this.profile, 'differential'),
+        autoReg: new CE.IntraSessionAutoregulator(this.profile, adapted.workout.autoregulation),
+        ergManualOffsetPct: 0, simGradeOffset: 0, lastAutoregUndo: null, rpeTimer: null,
+        calMarkers: {}, calibrationMeta: adapted.workout.calibrationMeta || null,
+        wattsArr: [], hrArr: [], cadArr: [], speedCmSArr: [], wbalArr: [], rrMsArr: [],
         wattsArr: [], hrArr: [], cadArr: [], speedCmSArr: [], wbalArr: [], rrMsArr: [],
         lsctWatts: [], lsctHr: [], lsctRrRest60s: [], lsctRpeSub: null, lsctDone: false,
         efRefSamples: [], efRef: null, liveTrimp: 0
@@ -1865,9 +1880,35 @@
       }
     },
 
-    _applyCurrentErgTarget(force = false) {
+_applyCurrentErgTarget(force = false) {
       const seg = this.live.segments[this.live.segIdx];
       if (!seg) return 0;
+
+      const cueBanner = document.getElementById('banner-cal-cue');
+      if (cueBanner) {
+        if (seg.cue) {
+          document.getElementById('cal-cue-msg').textContent = seg.cue;
+          cueBanner.classList.add('visible');
+        } else {
+          cueBanner.classList.remove('visible');
+        }
+      }
+
+      const btnMinus = document.getElementById('btn-erg-minus');
+      const btnPlus = document.getElementById('btn-erg-plus');
+
+      if (seg.ftmsMode === 'SIM') {
+        const grade = Math.max(0, Math.min(12, (seg.simGradePct ?? 2.5) + (this.live.simGradeOffset || 0)));
+        this.ftms.setSimGrade(grade, force);
+        document.getElementById('live-erg-target').textContent = `SIM +${grade.toFixed(1)} % (Libre)`;
+        document.getElementById('live-erg-offset').textContent = 'ALL-OUT';
+        if (btnMinus) btnMinus.textContent = 'Pente -0.5%';
+        if (btnPlus) btnPlus.textContent = 'Pente +0.5%';
+        return seg.baseTargetWatts;
+      }
+
+      if (btnMinus) btnMinus.textContent = 'ERG -3%';
+      if (btnPlus) btnPlus.textContent = 'ERG +3%';
       const mult = Math.max(0.75, 1 + this.live.ergManualOffsetPct);
       const targetW = seg.baseTargetWatts === 0 ? 0 : Math.round(seg.currentTargetWatts * mult);
       this.ftms.setTargetPower(targetW, force);
@@ -1884,7 +1925,7 @@
         if (this.simActive) {
           const curSeg = this.live.segments[this.live.segIdx];
           let simW = parseInt(document.getElementById('sim-w').value, 10);
-          if (this.simFollowErg && curSeg && this.live.state === 'RUNNING') {
+          if (this.simFollowErg && curSeg && curSeg.ftmsMode !== 'SIM' && this.live.state === 'RUNNING') {
             const mult = Math.max(0.75, 1 + this.live.ergManualOffsetPct);
             const tgt = curSeg.baseTargetWatts === 0 ? 0 : Math.round(curSeg.currentTargetWatts * mult);
             simW = tgt > 0 ? Math.max(0, tgt + Math.round((Math.random() - 0.5) * 4)) : 0;
@@ -1952,12 +1993,16 @@
         L.efRef = CE.MathUtils.mean(L.efRefSamples);
       }
       if (seg.lsctPart) { L.lsctWatts.push(w); L.lsctHr.push(hr); }
+      if (seg.calTag) { /* <<< AJOUT */
+        if (!L.calMarkers[seg.calTag]) L.calMarkers[seg.calTag] = { startIdx: L.wattsArr.length - 1, endIdx: L.wattsArr.length }; /* <<< AJOUT */
+        else L.calMarkers[seg.calTag].endIdx = L.wattsArr.length;
+      } /* <<< AJOUT */
 
       this._applyCurrentErgTarget(false);
       const remSec = Math.max(0, seg.durationSec - L.segElapsed);
 
-      // Autorégulation ERG active uniquement quand un flux puissance existe (FTMS ou Simu)
-      if (!seg.lsctPart && (this.ftms.connected || this.simActive)) {
+      // Autorégulation ERG désactivée pendant le Mini-LSCT et les efforts de calibration
+      if (!seg.lsctPart && !seg.calTag && (this.ftms.connected || this.simActive)) {
         const evt = L.autoReg.step({
           elapsedSec: L.totalElapsed, watts: w, hr, cadence: cad,
           wbalPct: L.wbalTracker.getPct(), domain: seg.domain, isRecovery: seg.isRecovery,
@@ -1971,7 +2016,7 @@
 
       if (L.segElapsed >= seg.durationSec) {
         const finishedPart = seg.lsctPart;
-        L.segIdx += 1; L.segElapsed = 0;
+        L.segIdx += 1; L.segElapsed = 0; L.simGradeOffset = 0; 
         if (finishedPart === 'S2') this._showLsctRpePrompt();
         else if (finishedPart === 'REST60' && !L.lsctDone) this._finalizeMiniLsct();
 
@@ -2093,7 +2138,7 @@
     },
 
     _hideLiveBanners() {
-      ['banner-autoreg', 'banner-lsct', 'banner-rpe'].forEach(id => document.getElementById(id).classList.remove('visible'));
+      ['banner-autoreg', 'banner-lsct', 'banner-rpe'].forEach(id => document.getElementById(id).classList.remove('visible'));['banner-autoreg', 'banner-lsct', 'banner-rpe', 'banner-cal-cue'].forEach(id => document.getElementById(id)?.classList.remove('visible'));
     },
 
     _renderLiveHud() {
@@ -2199,7 +2244,9 @@
         streams, load, zonesMin, hasPowerData, meanHr: Math.round(meanHr), dec, mmp, ef,
         startIso: L.startIso || new Date().toISOString(),
         archetype: hasPowerData ? (L.workout?.archetype || 'LIBRE') : `${L.workout?.archetype || 'CARDIO'} (FC)`,
-        hasLsct: L.lsctDone
+        hasLsct: L.lsctDone,
+        calibrationMeta: L.calibrationMeta || null,
+        calMarkers: L.calMarkers || {}
       };
 
       document.getElementById('sum-subtitle').textContent = `${this.pendingSave.archetype} · ${this.pendingSave.startIso.slice(0, 16).replace('T', ' ')}`;
@@ -2239,6 +2286,9 @@
       this.pendingSave = null;
       await this.refreshPrepAndHub();
       this._switchTab('history');
+      if (p.calibrationMeta && window.CalibrationModule) {
+        await window.CalibrationModule.onCalibrationSessionSaved(meta, p.streams, p.calibrationMeta, p.calMarkers);
+      }
     },
 
     exportTcxFromStreams(meta, streams) {
@@ -2396,6 +2446,7 @@
       document.getElementById('btn-start-tour').addEventListener('click', launchTour);
       document.getElementById('btn-relaunch-tour').addEventListener('click', launchTour);
       document.getElementById('btn-relaunch-onboarding').addEventListener('click', () => this.openOnboarding(true));
+      document.getElementById('btn-relaunch-calibration').addEventListener('click', () => window.CalibrationModule?.resetAndOpenJourney());
 
       // BLE, WakeLock, Simulateur
       document.getElementById('btn-ble-ftms').addEventListener('click', async () => {
@@ -2443,12 +2494,16 @@
       document.getElementById('btn-live-ext-rest').addEventListener('click', () => {
         if (this.live.segments[this.live.segIdx]) this.live.segments[this.live.segIdx].durationSec += 30;
       });
-      document.getElementById('btn-erg-minus').addEventListener('click', () => {
-        this.live.ergManualOffsetPct = Math.max(-0.20, this.live.ergManualOffsetPct - 0.03);
+      document.getElementById('btn-erg-minus').addEventListener('click', () => { /* <<< MODIFIÉ */
+        const seg = this.live.segments[this.live.segIdx];
+        if (seg && seg.ftmsMode === 'SIM') this.live.simGradeOffset = Math.max(-2.5, (this.live.simGradeOffset || 0) - 0.5);
+        else this.live.ergManualOffsetPct = Math.max(-0.20, this.live.ergManualOffsetPct - 0.03);
         this._applyCurrentErgTarget(true);
       });
-      document.getElementById('btn-erg-plus').addEventListener('click', () => {
-        this.live.ergManualOffsetPct = Math.min(0.15, this.live.ergManualOffsetPct + 0.03);
+      document.getElementById('btn-erg-plus').addEventListener('click', () => { /* <<< MODIFIÉ */
+        const seg = this.live.segments[this.live.segIdx];
+        if (seg && seg.ftmsMode === 'SIM') this.live.simGradeOffset = Math.min(7.5, (this.live.simGradeOffset || 0) + 0.5);
+        else this.live.ergManualOffsetPct = Math.min(0.15, this.live.ergManualOffsetPct + 0.03);
         this._applyCurrentErgTarget(true);
       });
       document.getElementById('btn-live-finish').addEventListener('click', () => this.openFinishModal());
