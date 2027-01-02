@@ -800,3 +800,1862 @@
   </div>
 
 <script src="./cycling-engine.js"></script>
+<script src="./hub-charts.js"></script>
+<script src="./fit-importer.js"></script>
+<script src="./ui-help.js"></script>
+<script src="./onboarding.js"></script>
+<script>
+(() => {
+  'use strict';
+
+  // Enregistrement Service Worker PWA (v2)
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(err => console.warn('SW :', err));
+    });
+  }
+
+  // Vérification des 5 modules externes
+  const missing = [];
+  if (typeof window.CyclingEngine === 'undefined') missing.push('cycling-engine.js');
+  if (typeof window.HubCharts === 'undefined') missing.push('hub-charts.js');
+  if (typeof window.FitImporterModule === 'undefined') missing.push('fit-importer.js');
+  if (typeof window.UiHelp === 'undefined') missing.push('ui-help.js');
+  if (typeof window.OnboardingModule === 'undefined') missing.push('onboarding.js');
+
+  if (missing.length > 0) {
+    document.getElementById('modules-missing-msg').innerHTML =
+      `<strong>Fichier(s) manquant(s) à la racine du dépôt :</strong> <code>${missing.join('</code>, <code>')}</code>.`;
+    document.getElementById('modules-missing-alert').classList.add('visible');
+    if (missing.includes('cycling-engine.js') || missing.includes('onboarding.js')) return;
+  }
+
+  const CE = window.CyclingEngine;
+  const OB = window.OnboardingModule;
+
+  /* ==========================================================================
+     0. SCREEN WAKE LOCK
+     ========================================================================== */
+  class ScreenWakeLockManager {
+    constructor(onStatus) {
+      this.onStatus = onStatus;
+      this.sentinel = null;
+      this.desired = false;
+      this.supported = 'wakeLock' in navigator;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && this.desired) this._acquire();
+      });
+    }
+    async setActive(active) {
+      this.desired = active;
+      if (!this.supported) { this.onStatus(false, 'Écran : N/A'); return; }
+      if (active) await this._acquire(); else await this._release();
+    }
+    async _acquire() {
+      if (this.sentinel) return;
+      try {
+        this.sentinel = await navigator.wakeLock.request('screen');
+        this.sentinel.addEventListener('release', () => {
+          this.sentinel = null;
+          if (!this.desired) this.onStatus(false, 'Écran : Auto');
+        });
+        this.onStatus(true, 'Écran : Allumé');
+      } catch (_) { this.onStatus(false, 'Écran : Auto'); }
+    }
+    async _release() {
+      if (this.sentinel) { try { await this.sentinel.release(); } catch (_) {} }
+      this.sentinel = null;
+      this.onStatus(false, 'Écran : Auto');
+    }
+  }
+
+  /* ==========================================================================
+     1. STORAGE HUB (IndexedDB)
+     ========================================================================== */
+  class StorageHub {
+    constructor(dbName = 'CyclingLabDB', version = 1) {
+      this.dbName = dbName;
+      this.version = version;
+      this.db = null;
+    }
+
+    async init() {
+      if (navigator.storage && navigator.storage.persist) {
+        try { await navigator.storage.persist(); } catch (_) {}
+      }
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(this.dbName, this.version);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains('athlete_profile')) db.createObjectStore('athlete_profile', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('sessions_meta')) {
+            const s = db.createObjectStore('sessions_meta', { keyPath: 'sessionId' });
+            s.createIndex('dateIso', 'dateIso', { unique: false });
+            s.createIndex('fingerprint', 'fingerprint', { unique: true });
+          }
+          if (!db.objectStoreNames.contains('sessions_streams')) db.createObjectStore('sessions_streams', { keyPath: 'sessionId' });
+          if (!db.objectStoreNames.contains('mmp_cache')) {
+            const m = db.createObjectStore('mmp_cache', { keyPath: 'sessionId' });
+            m.createIndex('dateIso', 'dateIso', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('daily_logs')) db.createObjectStore('daily_logs', { keyPath: 'date' });
+          if (!db.objectStoreNames.contains('lsct_tests')) {
+            const l = db.createObjectStore('lsct_tests', { keyPath: 'id', autoIncrement: true });
+            l.createIndex('dateIso', 'dateIso', { unique: false });
+          }
+        };
+        req.onsuccess = () => { this.db = req.result; resolve(this.db); };
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    _req(storeName, mode, op) {
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(storeName, mode);
+        const req = op(tx.objectStore(storeName));
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async getProfile() {
+      const p = await this._req('athlete_profile', 'readonly', s => s.get('current'));
+      return OB.normalizeProfile(p);
+    }
+    saveProfile(p) { return this._req('athlete_profile', 'readwrite', s => s.put({ ...p, id: 'current' })); }
+    hasFingerprint(fp) { return this._req('sessions_meta', 'readonly', s => s.index('fingerprint').getKey(fp)).then(Boolean); }
+    getAllMeta() { return this._req('sessions_meta', 'readonly', s => s.getAll()); }
+    getStream(sessionId) { return this._req('sessions_streams', 'readonly', s => s.get(sessionId)); }
+    getAllMmp() { return this._req('mmp_cache', 'readonly', s => s.getAll()); }
+    getAllDailyLogs() { return this._req('daily_logs', 'readonly', s => s.getAll()); }
+    saveDailyLog(entry) { return this._req('daily_logs', 'readwrite', s => s.put(entry)); }
+    getAllLsct() { return this._req('lsct_tests', 'readonly', s => s.getAll()); }
+    addLsct(entry) { return this._req('lsct_tests', 'readwrite', s => s.add(entry)); }
+
+    saveSessionAtomic(meta, streams, mmpEntry) {
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(['sessions_meta', 'sessions_streams', 'mmp_cache'], 'readwrite');
+        tx.objectStore('sessions_meta').put(meta);
+        tx.objectStore('sessions_streams').put({ sessionId: meta.sessionId, ...streams });
+        tx.objectStore('mmp_cache').put(mmpEntry);
+        tx.oncomplete = () => resolve(meta.sessionId);
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    deleteSession(sessionId) {
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(['sessions_meta', 'sessions_streams', 'mmp_cache'], 'readwrite');
+        tx.objectStore('sessions_meta').delete(sessionId);
+        tx.objectStore('sessions_streams').delete(sessionId);
+        tx.objectStore('mmp_cache').delete(sessionId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async exportAllJson() {
+      const [profile, meta, streams, mmp, daily, lsct] = await Promise.all([
+        this.getProfile(), this.getAllMeta(),
+        this._req('sessions_streams', 'readonly', s => s.getAll()),
+        this.getAllMmp(), this.getAllDailyLogs(), this.getAllLsct()
+      ]);
+      const encodedStreams = streams.map(st => ({
+        sessionId: st.sessionId,
+        watts: Array.from(st.watts || []),
+        hr: Array.from(st.hr || []),
+        cadence: Array.from(st.cadence || []),
+        speedCmS: Array.from(st.speedCmS || []),
+        wbal: Array.from(st.wbal || []),
+        rrMs: Array.from(st.rrMs || [])
+      }));
+      return JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), profile, meta, streams: encodedStreams, mmp, daily, lsct });
+    }
+
+    async importAllJson(payload) {
+      if (payload.profile) await this.saveProfile(OB.normalizeProfile(payload.profile));
+      for (const d of (payload.daily || [])) await this.saveDailyLog(d);
+      for (const l of (payload.lsct || [])) {
+        const copy = { ...l }; delete copy.id;
+        await this.addLsct(copy);
+      }
+      const streamMap = new Map((payload.streams || []).map(s => [s.sessionId, s]));
+      const mmpMap = new Map((payload.mmp || []).map(m => [m.sessionId, m]));
+      for (const meta of (payload.meta || [])) {
+        const st = streamMap.get(meta.sessionId) || {};
+        const typedStreams = {
+          watts: new Uint16Array(st.watts || []),
+          hr: new Uint8Array(st.hr || []),
+          cadence: new Uint8Array(st.cadence || []),
+          speedCmS: new Uint16Array(st.speedCmS || []),
+          wbal: new Float32Array(st.wbal || []),
+          rrMs: new Uint16Array(st.rrMs || [])
+        };
+        const mmp = mmpMap.get(meta.sessionId) || { sessionId: meta.sessionId, dateIso: meta.dateIso, fresh: {}, fatigued: {} };
+        await this.saveSessionAtomic(meta, typedStreams, mmp);
+      }
+    }
+  }
+
+  /* ==========================================================================
+     2. WEB BLUETOOTH : FTMS (0x1826) & CARDIO + RR (0x180D / 0x2A37)
+     ========================================================================== */
+  class FtmsBleClient {
+    constructor(onData, onStatus) {
+      this.onData = onData;
+      this.onStatus = onStatus;
+      this.device = null;
+      this.controlPoint = null;
+      this.connected = false;
+      this.writeQueue = Promise.resolve();
+      this.lastCmdTime = 0;
+      this.lastCmdKey = '';
+    }
+
+    async connect() {
+      if (!navigator.bluetooth) throw new Error('Web Bluetooth non supporté sur ce navigateur. Ouvre CyclingLab dans Chrome ou Edge.');
+      this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [0x1826] }] });
+      this.device.addEventListener('gattserverdisconnected', () => {
+        this.connected = false;
+        this.controlPoint = null;
+        this.onStatus('DISCONNECTED', 'Home Trainer');
+      });
+      const server = await this.device.gatt.connect();
+      const service = await server.getPrimaryService(0x1826);
+
+      const bikeChar = await service.getCharacteristic(0x2AD2);
+      await bikeChar.startNotifications();
+      bikeChar.addEventListener('characteristicvaluechanged', e => this._parse(e.target.value));
+
+      try {
+        this.controlPoint = await service.getCharacteristic(0x2AD9);
+        await this.controlPoint.startNotifications();
+        await this._write(new Uint8Array([0x00]));
+        await this._write(new Uint8Array([0x07]));
+      } catch (err) {
+        console.warn('FTMS Control Point indisponible :', err);
+        this.controlPoint = null;
+      }
+      this.connected = true;
+      this.onStatus('CONNECTED', this.device.name || 'Home Trainer');
+    }
+
+    _parse(dv) {
+      if (dv.byteLength < 2) return;
+      const flags = dv.getUint16(0, true);
+      let off = 2, speedKmh = null, cadence = 0, watts = 0;
+      if ((flags & 0x0001) === 0 && off + 2 <= dv.byteLength) { speedKmh = dv.getUint16(off, true) * 0.01; off += 2; }
+      if ((flags & 0x0002) !== 0 && off + 2 <= dv.byteLength) off += 2;
+      if ((flags & 0x0004) !== 0 && off + 2 <= dv.byteLength) { cadence = Math.round(dv.getUint16(off, true) * 0.5); off += 2; }
+      if ((flags & 0x0008) !== 0 && off + 2 <= dv.byteLength) off += 2;
+      if ((flags & 0x0010) !== 0 && off + 3 <= dv.byteLength) off += 3;
+      if ((flags & 0x0020) !== 0 && off + 2 <= dv.byteLength) off += 2;
+      if ((flags & 0x0040) !== 0 && off + 2 <= dv.byteLength) { watts = Math.max(0, dv.getInt16(off, true)); off += 2; }
+      if (speedKmh === null) speedKmh = watts > 0 ? Math.min(55, 8 + Math.cbrt(watts) * 4.2) : 0;
+      this.onData({ watts, cadence, speedMs: speedKmh / 3.6 });
+    }
+
+    _write(bytes) {
+      if (!this.controlPoint) return Promise.resolve();
+      this.writeQueue = this.writeQueue
+        .then(() => this.controlPoint.writeValueWithResponse
+          ? this.controlPoint.writeValueWithResponse(bytes)
+          : this.controlPoint.writeValue(bytes))
+        .catch(e => console.warn('GATT FTMS :', e));
+      return this.writeQueue;
+    }
+
+    setTargetPower(watts, force = false) {
+      if (!this.connected || !this.controlPoint) return;
+      const w = Math.max(30, Math.min(900, Math.round(watts)));
+      const key = `ERG:${w}`;
+      const now = performance.now();
+      if (!force && key === this.lastCmdKey && now - this.lastCmdTime < 4000) return;
+      if (!force && now - this.lastCmdTime < 1000) return;
+      const buf = new ArrayBuffer(3);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x05);
+      dv.setInt16(1, w, true);
+      this._write(new Uint8Array(buf));
+      this.lastCmdKey = key;
+      this.lastCmdTime = now;
+    }
+  }
+
+  class HeartRateBleClient {
+    constructor(onData, onStatus) {
+      this.onData = onData;
+      this.onStatus = onStatus;
+      this.device = null;
+      this.connected = false;
+      this.recentCleanRR = [];
+      this.reconnectAttempts = 0;
+    }
+
+    async connect() {
+      if (!navigator.bluetooth) throw new Error('Web Bluetooth non supporté sur ce navigateur.');
+      this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [0x180D] }] });
+      this.device.addEventListener('gattserverdisconnected', () => this._reconnect());
+      await this._attach();
+    }
+
+    async _attach() {
+      const server = await this.device.gatt.connect();
+      const service = await server.getPrimaryService(0x180D);
+      const char = await service.getCharacteristic(0x2A37);
+      await char.startNotifications();
+      char.addEventListener('characteristicvaluechanged', e => this._parse(e.target.value));
+      this.connected = true;
+      this.reconnectAttempts = 0;
+      this.onStatus('CONNECTED', this.device.name || 'Cardio');
+    }
+
+    async _reconnect() {
+      this.connected = false;
+      this.onStatus('RECONNECTING', 'Reconnexion...');
+      while (this.reconnectAttempts < 4 && this.device) {
+        this.reconnectAttempts++;
+        await new Promise(r => setTimeout(r, 1000 * this.reconnectAttempts));
+        try { await this._attach(); return; } catch (_) {}
+      }
+      this.onStatus('DISCONNECTED', 'Cardio');
+    }
+
+    _parse(dv) {
+      if (dv.byteLength < 2) return;
+      const flags = dv.getUint8(0);
+      const hr16 = (flags & 0x01) !== 0;
+      const eePresent = (flags & 0x08) !== 0;
+      const rrPresent = (flags & 0x10) !== 0;
+      let off = 1;
+      const hr = hr16 ? dv.getUint16(off, true) : dv.getUint8(off);
+      off += hr16 ? 2 : 1;
+      if (eePresent) off += 2;
+
+      const rrCleanMs = [];
+      if (rrPresent) {
+        while (off + 2 <= dv.byteLength) {
+          const rawTicks = dv.getUint16(off, true);
+          off += 2;
+          const ms = (rawTicks * 1000) / 1024;
+          if (this._isValidRR(ms)) {
+            rrCleanMs.push(ms);
+            this.recentCleanRR.push(ms);
+            if (this.recentCleanRR.length > 5) this.recentCleanRR.shift();
+          }
+        }
+      }
+      this.onData({ hr, rrCleanMs });
+    }
+
+    _isValidRR(ms) {
+      if (ms < 300 || ms > 2000) return false;
+      if (this.recentCleanRR.length < 3) return true;
+      const med = CE.MathUtils.median(this.recentCleanRR);
+      return Math.abs(ms - med) / med <= 0.20;
+    }
+  }
+
+  /* ==========================================================================
+     3. UTILITAIRES WORKOUT & ZONES CARDIAQUES
+     ========================================================================== */
+  function hrRangeForDomain(domain, profile) {
+    const rest = profile.hrRest || 52;
+    const lt1 = profile.hrLt1 || 148;
+    const cp = profile.hrCp || 172;
+    const max = profile.hrMax || 190;
+    if (domain === 'Z1') return { min: Math.round(rest + (lt1 - rest) * 0.55), max: lt1, label: `< ${lt1} bpm` };
+    if (domain === 'Z2') return { min: lt1, max: cp, label: `${lt1}–${cp} bpm` };
+    return { min: cp, max: max, label: `> ${cp} bpm` };
+  }
+
+  function classifyHrDomain(hr, profile) {
+    if (!hr || hr <= 40) return 'Z1';
+    if (hr < (profile.hrLt1 || 148)) return 'Z1';
+    if (hr <= (profile.hrCp || 172)) return 'Z2';
+    return 'Z3';
+  }
+
+  function flattenWorkout(workout, profile) {
+    const segs = [];
+    for (const b of workout.blocks) {
+      if (b.type === 'MINI_LSCT_WARMUP') {
+        segs.push({ label: 'Mini-LSCT · Palier 1 (55% CP)', domain: 'Z1', durationSec: 300, baseTargetWatts: b.stages[0].targetWatts, isRecovery: false, lsctPart: 'S1' });
+        segs.push({ label: 'Mini-LSCT · Palier 2 (75% CP)', domain: 'Z1', durationSec: 300, baseTargetWatts: b.stages[1].targetWatts, isRecovery: false, lsctPart: 'S2' });
+        segs.push({ label: 'Mini-LSCT · Repos passif 60s', domain: 'Z1', durationSec: 60, baseTargetWatts: 0, isRecovery: true, lsctPart: 'REST60', captureHrr60: true });
+      } else if (b.type === 'WARMUP') {
+        segs.push({ label: 'Échauffement', domain: 'Z1', durationSec: b.duration_s, baseTargetWatts: b.targetWatts, isRecovery: false });
+      } else if (b.type === 'COOLDOWN') {
+        segs.push({ label: 'Retour au calme', domain: 'Z1', durationSec: b.duration_s, baseTargetWatts: b.targetWatts, isRecovery: true });
+      } else if (b.type === 'STEADY') {
+        segs.push({ label: `Bloc continu (${b.domain})`, domain: b.domain, durationSec: b.duration_s, baseTargetWatts: b.targetWatts, isRecovery: false });
+      } else if (b.type === 'INTERVALS') {
+        for (let s = 1; s <= b.sets; s++) {
+          segs.push({ label: `Série ${s}/${b.sets} (${b.domain})`, domain: b.domain, durationSec: b.on_s, baseTargetWatts: b.onWatts, isRecovery: false, targetCadenceRpm: b.targetCadenceRpm || null });
+          if (s < b.sets || b.off_s > 0) {
+            segs.push({ label: `Récupération ${s}/${b.sets}`, domain: 'Z1', durationSec: b.off_s, baseTargetWatts: b.offWatts, isRecovery: true, promptRpeOnStart: s < b.sets && b.domain !== 'Z1' });
+          }
+        }
+      } else if (b.type === 'OVER_UNDERS') {
+        for (let s = 1; s <= b.sets; s++) {
+          for (let c = 1; c <= b.cyclesPerSet; c++) {
+            segs.push({ label: `S${s} Over ${c}/${b.cyclesPerSet}`, domain: 'Z3', durationSec: b.over_s, baseTargetWatts: b.overWatts, isRecovery: false });
+            segs.push({ label: `S${s} Under ${c}/${b.cyclesPerSet}`, domain: 'Z2', durationSec: b.under_s, baseTargetWatts: b.underWatts, isRecovery: false });
+          }
+          if (s < b.sets) {
+            segs.push({ label: `Récupération inter-séries ${s}`, domain: 'Z1', durationSec: b.betweenSetsRest_s, baseTargetWatts: b.restWatts, isRecovery: true, promptRpeOnStart: true });
+          }
+        }
+      } else if (b.type === 'INTERMITTENT_SERIES') {
+        for (let s = 1; s <= b.sets; s++) {
+          for (let r = 1; r <= b.reps; r++) {
+            segs.push({ label: `S${s} · 30/30 ON (${r}/${b.reps})`, domain: 'Z3', durationSec: b.on_s, baseTargetWatts: b.onWatts, isRecovery: false, targetCadenceRpm: b.targetCadenceRpm || [90, 100] });
+            if (r < b.reps) segs.push({ label: `S${s} · 30/30 OFF (${r}/${b.reps})`, domain: 'Z1', durationSec: b.off_s, baseTargetWatts: b.offWatts, isRecovery: true });
+          }
+          if (s < b.sets) {
+            segs.push({ label: `Récupération Série ${s}/${b.sets}`, domain: 'Z1', durationSec: b.betweenSetsRest_s, baseTargetWatts: b.restWatts, isRecovery: true, promptRpeOnStart: true });
+          }
+        }
+      }
+    }
+    return segs.map((s, idx) => ({
+      ...s,
+      id: idx,
+      currentTargetWatts: s.baseTargetWatts,
+      hrTarget: hrRangeForDomain(s.domain, profile)
+    }));
+  }
+
+  function domainColor(domain) {
+    return domain === 'Z3' ? '#f87171' : (domain === 'Z2' ? '#facc15' : '#38bdf8');
+  }
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+
+  function todayIsoDate() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  /* ==========================================================================
+     4. APPLICATION PRINCIPALE
+     ========================================================================== */
+  const App = {
+    hub: new StorageHub(),
+    profile: OB.normalizeProfile(null),
+    ftms: null,
+    hrBle: null,
+    wakeLock: null,
+    charts: null,
+    fitImporter: null,
+
+    simActive: false,
+    simFollowErg: true,
+    sensor: { watts: 0, cadence: 0, speedMs: 0, hr: 0, lastFtmsMs: 0, lastHrMs: 0 },
+    watts3sBuf: [],
+
+    currentDecision: null,
+    currentAdapted: null,
+    lastCalibratedFit: null,
+
+    live: {
+      state: 'IDLE',
+      workout: null, segments: [], segIdx: 0, segElapsed: 0, totalElapsed: 0, startIso: null,
+      wbalTracker: null, autoReg: null, ergManualOffsetPct: 0, lastAutoregUndo: null, rpeTimer: null,
+      wattsArr: [], hrArr: [], cadArr: [], speedCmSArr: [], wbalArr: [], rrMsArr: [],
+      lsctWatts: [], lsctHr: [], lsctRrRest60s: [], lsctRpeSub: null, lsctDone: false,
+      efRefSamples: [], efRef: null, liveTrimp: 0
+    },
+    pendingSave: null,
+
+    hasPowerEquipment() {
+      const eq = this.profile.equipment || {};
+      return Boolean(eq.trainerFtms || eq.powerMeter);
+    },
+
+    async init() {
+      if (window.UiHelp) window.UiHelp.init();
+      await this.hub.init();
+      this.profile = await this.hub.getProfile();
+      OB.applyProfileToDom(this.profile);
+      this._syncModeButtons();
+
+      this.wakeLock = new ScreenWakeLockManager((active, label) => {
+        document.getElementById('lbl-wake').textContent = label;
+        document.getElementById('dot-wake').className = active ? 'dot warn' : 'dot';
+        document.getElementById('btn-wake-lock').classList.toggle('wake-on', active);
+      });
+
+      this._initBleClients();
+      this._bindUI();
+
+      if (window.HubCharts) {
+        this.charts = new window.HubCharts.HubChartsController({
+          pdCanvas: document.getElementById('chart-pd'),
+          loadCanvas: document.getElementById('chart-load'),
+          lsctCanvas: document.getElementById('chart-lsct')
+        });
+      }
+      if (window.FitImporterModule) {
+        this.fitImporter = new window.FitImporterModule.FitImporter(this.hub, CE);
+      }
+
+      this._renderProfileForm();
+      await this.refreshPrepAndHub();
+      this._startMasterLoop();
+
+      // Lancement automatique de l'onboarding à la première ouverture
+      if (!this.profile.onboardingDone) {
+        this.openOnboarding(false);
+      }
+    },
+
+    openOnboarding(isRelaunch = false) {
+      OB.open({
+        currentProfile: this.profile,
+        hub: this.hub,
+        fitImporter: this.fitImporter,
+        cyclingEngine: CE,
+        isRelaunch,
+        onComplete: async (savedProfile, { launchTour }) => {
+          this.profile = OB.normalizeProfile(savedProfile);
+          OB.applyProfileToDom(this.profile);
+          this._syncModeButtons();
+          this._renderProfileForm();
+          await this.refreshPrepAndHub();
+          if (launchTour && window.UiHelp) {
+            setTimeout(() => window.UiHelp.startTour({ onSwitchTab: (t) => this._switchTab(t) }), 250);
+          }
+        }
+      });
+    },
+
+    _syncModeButtons() {
+      const isExpert = this.profile.uiMode === 'expert';
+      document.getElementById('btn-mode-essential').classList.toggle('active', !isExpert);
+      document.getElementById('btn-mode-expert').classList.toggle('active', isExpert);
+    },
+
+    async _setUiMode(mode) {
+      this.profile.uiMode = mode === 'expert' ? 'expert' : 'essential';
+      OB.applyProfileToDom(this.profile);
+      this._syncModeButtons();
+      await this.hub.saveProfile(this.profile);
+      if (this.charts) this.charts.resizeAll();
+    },
+
+    _initBleClients() {
+      this.ftms = new FtmsBleClient(
+        (d) => {
+          if (this.simActive) return;
+          this.sensor.watts = d.watts;
+          this.sensor.cadence = d.cadence;
+          this.sensor.speedMs = d.speedMs;
+          this.sensor.lastFtmsMs = performance.now();
+        },
+        (st, lbl) => {
+          document.getElementById('lbl-ftms').textContent = lbl;
+          document.getElementById('dot-ftms').className = st === 'CONNECTED' ? 'dot ok' : 'dot';
+          document.getElementById('btn-ble-ftms').classList.toggle('connected', st === 'CONNECTED');
+          this._updateLiveSourceBadge();
+        }
+      );
+
+      this.hrBle = new HeartRateBleClient(
+        (d) => {
+          if (this.simActive) return;
+          this.sensor.hr = d.hr;
+          this.sensor.lastHrMs = performance.now();
+          if (d.rrCleanMs.length > 0) {
+            this._pulseRR(d.rrCleanMs[d.rrCleanMs.length - 1]);
+            if (this.live.state === 'RUNNING') {
+              const curSeg = this.live.segments[this.live.segIdx];
+              for (const ms of d.rrCleanMs) {
+                this.live.rrMsArr.push(Math.round(ms));
+                if (curSeg && curSeg.lsctPart === 'REST60') this.live.lsctRrRest60s.push(ms);
+              }
+            }
+          }
+        },
+        (st, lbl) => {
+          document.getElementById('lbl-hr').textContent = lbl;
+          document.getElementById('dot-hr').className = st === 'CONNECTED' ? 'dot ok' : (st === 'RECONNECTING' ? 'dot warn' : 'dot');
+          document.getElementById('btn-ble-hr').classList.toggle('connected', st === 'CONNECTED');
+          this._updateLiveSourceBadge();
+        }
+      );
+    },
+
+    _updateLiveSourceBadge() {
+      const badge = document.getElementById('live-source-badge');
+      if (this.simActive) {
+        badge.textContent = 'Source : Simulateur virtuel';
+        badge.className = 'badge-soft estimated';
+      } else if (this.ftms.connected && this.hrBle.connected) {
+        badge.textContent = 'Source : Home Trainer + Cardio BLE';
+        badge.className = 'badge-soft verified';
+      } else if (this.ftms.connected) {
+        badge.textContent = 'Source : Home Trainer BLE';
+        badge.className = 'badge-soft verified';
+      } else if (this.hrBle.connected) {
+        badge.textContent = 'Source : Cardio seul (BLE)';
+        badge.className = 'badge-soft verified';
+      } else {
+        badge.textContent = 'En attente de capteur';
+        badge.className = 'badge-soft';
+      }
+    },
+
+    _pulseRR(lastMs) {
+      const dot = document.getElementById('rr-dot');
+      dot.classList.add('beat');
+      setTimeout(() => dot.classList.remove('beat'), 140);
+      document.getElementById('live-rr-stat').textContent = `RR ${Math.round(lastMs)} ms`;
+    },
+
+    /* ---------------- CALCULS HISTORIQUE & PRÉPARATION ---------------- */
+    async _computeDailyDynamics() {
+      const [metaList, dailyLogs] = await Promise.all([this.hub.getAllMeta(), this.hub.getAllDailyLogs()]);
+      const map = new Map();
+      const addDay = (dateStr) => {
+        if (!map.has(dateStr)) map.set(dateStr, { date: dateStr, sRpe: 0, bTrimp: 0, z3Min: 0 });
+        return map.get(dateStr);
+      };
+      for (const m of metaList) {
+        const d = addDay(m.dateDay || m.dateIso.slice(0, 10));
+        d.sRpe += (m.sRpe || 0);
+        d.bTrimp += (m.bTrimp || 0);
+        d.z3Min += (m.zonesMin?.z3 || 0);
+      }
+      for (const dl of dailyLogs) {
+        const d = addDay(dl.date);
+        d.sRpe += (dl.otherSrpe || 0);
+      }
+
+      const today = todayIsoDate();
+      const allDates = Array.from(map.keys()).sort();
+      if (allDates.length === 0) return [];
+      const start = new Date(allDates[0] + 'T00:00:00');
+      const end = new Date(today + 'T00:00:00');
+      const continuous = [];
+      for (let cur = new Date(start); cur <= end; cur.setDate(cur.getDate() + 1)) {
+        const ds = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, '0')}-${String(cur.getDate()).padStart(2, '0')}`;
+        continuous.push(map.get(ds) || { date: ds, sRpe: 0, bTrimp: 0, z3Min: 0 });
+      }
+      return CE.LoadModel.computeLoadDynamics(continuous);
+    },
+
+    async refreshPrepAndHub() {
+      const today = todayIsoDate();
+      const p = this.profile;
+      const hasPower = this.hasPowerEquipment();
+      const tidCfg = CE.PrescriptionEngine.selectTidModel(p.weeklyHours || 6);
+      const tidLbl = tidCfg.model === 'POLARIZED' ? 'Polarisé' : (tidCfg.model === 'PYRAMIDAL_DENSE' ? 'Pyramidal dense' : 'Pyramidal');
+
+      document.getElementById('prep-greeting').textContent = p.firstName ? `Bonjour, ${p.firstName}` : "Aujourd'hui";
+      document.getElementById('prep-date-lbl').textContent = today;
+      document.getElementById('prep-tid-badge').textContent = `${tidLbl} · ${p.sessionsPerWeek || 4} séances / ${p.weeklyHours || 6} h`;
+      document.getElementById('prep-zones-badge').textContent = hasPower
+        ? `CP ${p.cp} W · LT1 ${p.lt1} W · W' ${(p.wPrime / 1000).toFixed(1)} kJ`
+        : `Z1 < ${p.hrLt1} · Z2 ${p.hrLt1}–${p.hrCp} · Z3 > ${p.hrCp} bpm`;
+
+      const [metaList, dailyLogs, lsctTests, mmpList, dynamics] = await Promise.all([
+        this.hub.getAllMeta(), this.hub.getAllDailyLogs(),
+        this.hub.getAllLsct(), this.hub.getAllMmp(),
+        this._computeDailyDynamics()
+      ]);
+
+      const todayLog = dailyLogs.find(d => d.date === today);
+      if (todayLog && todayLog.q) {
+        ['q1', 'q2', 'q3', 'q4'].forEach((k, idx) => {
+          document.getElementById(`in-${k}`).value = todayLog.q[idx];
+          document.getElementById(`val-${k}`).textContent = `${todayLog.q[idx]} / 5`;
+        });
+        if (todayLog.morningHrv) document.getElementById('in-hrv').value = todayLog.morningHrv;
+        document.getElementById('in-other-srpe').value = todayLog.otherSrpe || 0;
+      }
+
+      const subjScores = dailyLogs
+        .filter(d => d.date < today && Number.isFinite(d.subjScore))
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .slice(-28)
+        .map(d => d.subjScore);
+
+      const curSubj = CE.ReadinessModel.computeSubjectiveScore({
+        sleep: parseFloat(document.getElementById('in-q1').value),
+        legs: parseFloat(document.getElementById('in-q2').value),
+        stressInv: parseFloat(document.getElementById('in-q3').value),
+        motivation: parseFloat(document.getElementById('in-q4').value)
+      });
+      document.getElementById('rd-subj-val').textContent = curSubj.toFixed(2);
+
+      lsctTests.sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+      let lsctEval = null, daysSinceLsct = 99;
+      if (lsctTests.length > 0) {
+        const last = lsctTests[lsctTests.length - 1];
+        daysSinceLsct = Math.max(0, Math.floor((Date.now() - new Date(last.dateIso).getTime()) / 86400000));
+        lsctEval = CE.ReadinessModel.evaluateMiniLsct(last, lsctTests.slice(0, -1), 0);
+        document.getElementById('rd-lsct-age').textContent = daysSinceLsct === 0 ? "Aujourd'hui" : `Il y a ${daysSinceLsct} j`;
+      } else {
+        document.getElementById('rd-lsct-age').textContent = 'Aucun';
+      }
+
+      const latestDyn = dynamics.length
+        ? dynamics[dynamics.length - 1]
+        : { zAtl: 0, zAtlZ3: 0, ctlSrpe: 0, atlSrpe: 0, ctlHr: 0, atlHr: 0, ctlZ3: 0, atlZ3: 0, ramp7Ctl: 0, monotony7: 0, strain7: 0 };
+
+      const hrvLogs = dailyLogs.filter(d => Number.isFinite(d.morningHrv)).sort((a, b) => a.date.localeCompare(b.date));
+      const hrvEval = CE.ReadinessModel.evaluateMorningHrv(
+        hrvLogs.slice(-7).map(d => d.morningHrv),
+        hrvLogs.slice(-35, -7).map(d => d.morningHrv),
+        0
+      );
+
+      const arch = document.getElementById('sel-archetype').value;
+      const plannedDomain = ['VO2MAX_INTERMITTENT', 'VO2MAX_LONG', 'ANAEROBIC_WPRIME'].includes(arch) ? 'Z3'
+        : (arch === 'ENDURANCE_Z1' ? 'Z1' : 'Z2');
+
+      this.currentDecision = CE.DecisionEngine.computeReadinessDecision({
+        subjScoreToday: curSubj, subjBaseline28d: subjScores,
+        lsctEval, daysSinceLsct, zAtl: latestDyn.zAtl, zAtlZ3: latestDyn.zAtlZ3, hrvEval, plannedDomain
+      });
+      this._renderReadinessBanner(this.currentDecision);
+
+      const cut14 = Date.now() - 14 * 86400000;
+      let t1 = 0, t2 = 0, t3 = 0;
+      for (const m of metaList) {
+        if (new Date(m.dateIso).getTime() >= cut14 && m.zonesMin) {
+          t1 += m.zonesMin.z1; t2 += m.zonesMin.z2; t3 += m.zonesMin.z3;
+        }
+      }
+      const sumT = t1 + t2 + t3;
+      const actual14dTidPct = sumT > 30
+        ? { z1: Math.round((t1 / sumT) * 100), z2: Math.round((t2 / sumT) * 100), z3: Math.round((t3 / sumT) * 100) }
+        : null;
+
+      const wantLsct = Boolean(p.equipment?.trainerFtms) && document.getElementById('sel-lsct').value === '1';
+
+      this.currentAdapted = CE.PrescriptionEngine.adaptDailyWorkout({
+        plannedArchetype: arch,
+        profile: p,
+        readinessDecision: this.currentDecision,
+        legsScore: parseFloat(document.getElementById('in-q2').value),
+        actual14dTidPct,
+        targetTidPct: tidCfg.targetPct,
+        availableMin: parseInt(document.getElementById('in-avail-min').value, 10) || 60,
+        includeLsct: wantLsct
+      });
+
+      this._renderWorkoutPreview(this.currentAdapted);
+      this._renderAdaptationCard(mmpList, lsctTests, metaList);
+      this._renderHistoryTab(metaList, lsctTests, latestDyn, actual14dTidPct, mmpList, dynamics);
+    },
+
+    _renderReadinessBanner(dec) {
+      document.getElementById('rd-banner').className = `rd-banner ${dec.status}`;
+      document.getElementById('rd-value').textContent = dec.rd;
+      const pill = document.getElementById('rd-status-pill');
+      pill.className = `status-pill ${dec.status}`;
+      pill.textContent = dec.status === 'GREEN' ? 'VERT (GO)' : (dec.status === 'ORANGE' ? 'ORANGE (ADAPTER)' : 'ROUGE (RÉCUP)');
+      document.getElementById('rd-vetoes').textContent = dec.vetoes.length ? dec.vetoes.join(', ') : 'Aucun';
+
+      const isExpert = this.profile.uiMode === 'expert';
+      if (dec.coldStart) {
+        document.getElementById('rd-breakdown').textContent = 'Apprentissage en cours (seuils prudents pendant les 7 premiers jours)';
+      } else if (isExpert) {
+        document.getElementById('rd-breakdown').textContent = `zSubj ${dec.components.zSubj} · zLSCT ${dec.components.zLsct} · zCharge ${dec.components.zLoad} · zHRV ${dec.components.zHrv}`;
+      } else {
+        document.getElementById('rd-breakdown').textContent = dec.status === 'GREEN'
+          ? 'Tous les voyants sont bons pour la séance prévue.'
+          : (dec.status === 'ORANGE' ? 'Fatigue modérée détectée : séance allégée automatiquement.' : 'Fatigue marquée : repos ou sortie très douce recommandée.');
+      }
+    },
+
+    _renderWorkoutPreview(adapted) {
+      const segs = flattenWorkout(adapted.workout, this.profile);
+      const totalSec = segs.reduce((s, x) => s + x.durationSec, 0);
+      document.getElementById('preview-summary').innerHTML =
+        `<span>Retenue : <strong style="color:var(--accent)">${adapted.workout.archetype}</strong></span>` +
+        `<span>Durée : <strong>${formatMMSS(totalSec)}</strong> (${segs.length} blocs)</span>`;
+
+      document.getElementById('adaptation-notes').innerHTML = adapted.notes.length
+        ? adapted.notes.map(n => `<div class="note-item">${n}</div>`).join('')
+        : '<div class="note-item" style="border-color:var(--green)">Feu VERT : séance prévue maintenue intégralement.</div>';
+
+      this._drawWorkoutProfileCanvas(document.getElementById('preview-canvas'), segs, null);
+    },
+
+    _drawWorkoutProfileCanvas(canvas, segs, liveObj) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 20) return;
+      canvas.width = Math.floor(rect.width);
+      canvas.height = Math.floor(rect.height);
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+
+      ctx.fillStyle = '#070b14';
+      ctx.fillRect(0, 0, W, H);
+      if (!segs || segs.length === 0) return;
+
+      const hrOnlyVisual = !this.hasPowerEquipment() && !this.ftms.connected && !this.simActive;
+      const totalSec = Math.max(1, segs.reduce((s, x) => s + x.durationSec, 0));
+
+      if (hrOnlyVisual) {
+        // Mode Cardio seul : ordonnée sur l'échelle FC (hrRest..hrMax)
+        const hrMin = Math.max(40, (this.profile.hrRest || 50) + 15);
+        const hrMax = (this.profile.hrMax || 190) + 5;
+        const yOfHr = (bpm) => H - 14 - ((Math.max(hrMin, bpm) - hrMin) / Math.max(40, hrMax - hrMin)) * (H - 28);
+
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(248, 113, 113, 0.5)';
+        ctx.beginPath(); ctx.moveTo(0, yOfHr(this.profile.hrCp)); ctx.lineTo(W, yOfHr(this.profile.hrCp)); ctx.stroke();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+        ctx.beginPath(); ctx.moveTo(0, yOfHr(this.profile.hrLt1)); ctx.lineTo(W, yOfHr(this.profile.hrLt1)); ctx.stroke();
+        ctx.setLineDash([]);
+
+        let acc = 0;
+        for (let i = 0; i < segs.length; i++) {
+          const s = segs[i];
+          const x0 = (acc / totalSec) * W;
+          const wPx = Math.max(1, (s.durationSec / totalSec) * W);
+          const targetBpm = s.domain === 'Z3' ? this.profile.hrCp + 8 : (s.domain === 'Z2' ? Math.round((this.profile.hrLt1 + this.profile.hrCp) / 2) : this.profile.hrLt1 - 10);
+          const yTop = yOfHr(targetBpm);
+          ctx.fillStyle = domainColor(s.domain);
+          ctx.globalAlpha = (liveObj && i === liveObj.segIdx) ? 0.55 : 0.25;
+          ctx.fillRect(x0, yTop, wPx - 0.5, H - 14 - yTop);
+          ctx.globalAlpha = 1;
+          ctx.fillRect(x0, yTop, wPx - 0.5, 2.5);
+          acc += s.durationSec;
+        }
+
+        if (liveObj && liveObj.hrArr.length > 1) {
+          ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 2.4; ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < liveObj.hrArr.length; i++) {
+            const hr = liveObj.hrArr[i];
+            if (hr <= 40) continue;
+            const x = Math.min(W, (i / totalSec) * W), y = yOfHr(hr);
+            if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+
+          const cx = Math.min(W, (liveObj.totalElapsed / totalSec) * W);
+          ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, H); ctx.stroke();
+        }
+        return;
+      }
+
+      // Mode Puissance (Home trainer / Capteur / Simulateur)
+      const maxW = Math.max(this.profile.cp * 1.45, ...segs.map(s => s.currentTargetWatts * 1.15), 250);
+      const yOf = (w) => H - 14 - (w / maxW) * (H - 28);
+
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.45)';
+      ctx.beginPath(); ctx.moveTo(0, yOf(this.profile.cp)); ctx.lineTo(W, yOf(this.profile.cp)); ctx.stroke();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+      ctx.beginPath(); ctx.moveTo(0, yOf(this.profile.lt1)); ctx.lineTo(W, yOf(this.profile.lt1)); ctx.stroke();
+      ctx.setLineDash([]);
+
+      let acc = 0;
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        const x0 = (acc / totalSec) * W;
+        const wPx = Math.max(1, (s.durationSec / totalSec) * W);
+        const yTop = yOf(s.currentTargetWatts);
+        ctx.fillStyle = domainColor(s.domain);
+        ctx.globalAlpha = (liveObj && i === liveObj.segIdx) ? 0.55 : 0.25;
+        ctx.fillRect(x0, yTop, wPx - 0.5, H - 14 - yTop);
+        ctx.globalAlpha = 1;
+        ctx.fillRect(x0, yTop, wPx - 0.5, 2.5);
+        acc += s.durationSec;
+      }
+
+      if (liveObj && liveObj.wattsArr.length > 1) {
+        const n = liveObj.wattsArr.length;
+        ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const x = Math.min(W, (i / totalSec) * W), y = yOf(liveObj.wattsArr[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 1.6; ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < n; i++) {
+          const hr = liveObj.hrArr[i];
+          if (hr <= 40) continue;
+          const x = Math.min(W, (i / totalSec) * W);
+          const y = H - 14 - ((hr - 50) / Math.max(80, this.profile.hrMax - 50)) * (H - 28);
+          if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = '#a855f7'; ctx.lineWidth = 1.5; ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const x = Math.min(W, (i / totalSec) * W);
+          const y = H - 14 - (liveObj.wbalArr[i] / Math.max(1, this.profile.wPrime)) * (H - 28);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        const cx = Math.min(W, (liveObj.totalElapsed / totalSec) * W);
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, H); ctx.stroke();
+      }
+    },
+
+    _renderAdaptationCard(mmpList, lsctTests, metaList) {
+      const cut60 = Date.now() - 60 * 86400000;
+      const bestByDur = {};
+      for (const m of mmpList) {
+        if (new Date(m.dateIso).getTime() < cut60) continue;
+        for (const [d, p] of Object.entries(m.fresh || {})) {
+          if (p > (bestByDur[d] || 0)) bestByDur[d] = p;
+        }
+      }
+      const mmpPoints = Object.entries(bestByDur).map(([t, p]) => ({ t: Number(t), p }));
+      const lsctEvals = [];
+      for (let i = 5; i < lsctTests.length; i++) {
+        lsctEvals.push({ ...CE.ReadinessModel.evaluateMiniLsct(lsctTests[i], lsctTests.slice(0, i), 0), dateIso: lsctTests[i].dateIso });
+      }
+      const longDec = metaList.filter(m => m.decouplingPct !== null && m.decouplingPct !== undefined).sort((a, b) => a.dateIso.localeCompare(b.dateIso));
+      const res = CE.DecisionEngine.detectAdaptation({ mmpPoints, currentProfile: this.profile, recentLsctEvals: lsctEvals, recentLongDecouplings: longDec });
+
+      const card = document.getElementById('prep-adaptation-card');
+      if (res.adaptationDetected) {
+        card.style.display = 'block';
+        document.getElementById('prep-adaptation-list').innerHTML = res.signals
+          .map(s => `<div class="note-item" style="border-color:var(--green)">${s.message}</div>`).join('');
+      } else {
+        card.style.display = 'none';
+      }
+    },
+
+    _renderHistoryTab(metaList, lsctTests, dyn, tid14, mmpList = [], dynamics = []) {
+      document.getElementById('hub-ctl-srpe').textContent = `${dyn.ctlSrpe} / ${dyn.atlSrpe}`;
+      document.getElementById('hub-ramp').textContent = `Rampe 7j : ${dyn.ramp7Ctl >= 0 ? '+' : ''}${dyn.ramp7Ctl}`;
+      document.getElementById('hub-ctl-hr').textContent = `${dyn.ctlHr} / ${dyn.atlHr}`;
+      document.getElementById('hub-atl-z3').textContent = `ATL Z3 : ${dyn.atlZ3} min/j`;
+      document.getElementById('hub-monotony').textContent = dyn.monotony7.toFixed(2);
+      document.getElementById('hub-monotony').style.color = dyn.monotonyAlert ? 'var(--red)' : 'var(--text)';
+      document.getElementById('hub-strain').textContent = `Strain 7j : ${dyn.strain7}`;
+      document.getElementById('hub-count').textContent = `${metaList.length} séance${metaList.length > 1 ? 's' : ''}`;
+      document.getElementById('hub-tid14').textContent = tid14 ? `Z1/Z2/Z3 : ${tid14.z1}/${tid14.z2}/${tid14.z3}%` : 'TID 14j : —';
+
+      const tbody = document.getElementById('sessions-tbody');
+      const sorted = [...metaList].sort((a, b) => b.dateIso.localeCompare(a.dateIso));
+      tbody.innerHTML = sorted.length === 0
+        ? '<tr><td colspan="9" style="color:var(--muted);text-align:center;padding:18px;">Aucune séance enregistrée. Lance une séance ou importe des fichiers .FIT.</td></tr>'
+        : sorted.map(m => `
+          <tr>
+            <td>${m.dateIso.slice(0, 16).replace('T', ' ')}</td>
+            <td><strong>${m.archetype || m.source}</strong></td>
+            <td>${formatMMSS(m.durationSec)}</td>
+            <td class="power-only">${m.totalKj ? `${m.totalKj} kJ (${m.relKj} kJ/kg)` : '—'}</td>
+            <td>${Math.round(m.zonesMin?.z1 || 0)} / ${Math.round(m.zonesMin?.z2 || 0)} / ${Math.round(m.zonesMin?.z3 || 0)}</td>
+            <td class="hr-only">${m.bTrimp}</td>
+            <td>${m.sRpe}${m.sRpeEstimated ? '*' : ''}</td>
+            <td class="power-only">${m.ef ? m.ef.toFixed(2) : '—'} ${m.decouplingPct !== null && m.decouplingPct !== undefined ? `(${m.decouplingPct}%)` : ''}</td>
+            <td>
+              <button type="button" class="btn btn-ghost btn-sm" data-export-id="${m.sessionId}">.TCX</button>
+              <button type="button" class="btn btn-danger btn-sm" data-del-id="${m.sessionId}">✕</button>
+            </td>
+          </tr>`).join('');
+
+      const lbody = document.getElementById('lsct-tbody');
+      const lSorted = [...lsctTests].sort((a, b) => b.dateIso.localeCompare(a.dateIso));
+      lbody.innerHTML = lSorted.length === 0
+        ? '<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:14px;">Aucun Mini-LSCT enregistré.</td></tr>'
+        : lSorted.map(l => `
+          <tr>
+            <td>${l.dateIso.slice(0, 16).replace('T', ' ')}</td>
+            <td>${l.pSub} W</td>
+            <td>${l.hrSub} bpm</td>
+            <td>${l.efLsct}</td>
+            <td>${l.rpeSub}</td>
+            <td>${l.hrr60} bpm</td>
+            <td class="expert-only">${l.lnRmssd60s ?? '—'}</td>
+            <td>${l.overreachingAlert ? '<span class="status-pill RED">OVERREACHING</span>' : '<span class="status-pill GREEN">OK</span>'}</td>
+          </tr>`).join('');
+
+      if (this.charts) {
+        this.charts.updateAll({ mmpList, profile: this.profile, dynamics, lsctTests });
+      }
+    },
+
+    /* ---------------- COCKPIT LIVE (SUPPORT COMPLET + CARDIO SEUL) ---------------- */
+    loadWorkoutIntoLive(adapted) {
+      const segs = flattenWorkout(adapted.workout, this.profile);
+      this.live = {
+        state: 'IDLE',
+        workout: adapted.workout, segments: segs, segIdx: 0, segElapsed: 0, totalElapsed: 0, startIso: null,
+        wbalTracker: new CE.WbalTracker(this.profile, 'differential'),
+        autoReg: new CE.IntraSessionAutoregulator(this.profile, adapted.workout.autoregulation),
+        ergManualOffsetPct: 0, lastAutoregUndo: null, rpeTimer: null,
+        wattsArr: [], hrArr: [], cadArr: [], speedCmSArr: [], wbalArr: [], rrMsArr: [],
+        lsctWatts: [], lsctHr: [], lsctRrRest60s: [], lsctRpeSub: null, lsctDone: false,
+        efRefSamples: [], efRef: null, liveTrimp: 0
+      };
+      this._hideLiveBanners();
+      document.getElementById('btn-live-start').disabled = false;
+      document.getElementById('btn-live-pause').disabled = true;
+      document.getElementById('btn-live-pause').textContent = 'Pause';
+      this._switchTab('live');
+      this._renderLiveHud();
+      this._drawWorkoutProfileCanvas(document.getElementById('live-canvas'), segs, this.live);
+    },
+
+    startLiveWorkout() {
+      if (!this.live.workout) this.loadWorkoutIntoLive(this.currentAdapted);
+      // Ne démarre le Simulateur auto que si AUCUN capteur réel (ni FTMS ni Cardio) n'est connecté
+      if (!this.ftms.connected && !this.hrBle.connected && !this.simActive) {
+        this._toggleSimulator(true);
+      }
+      if (this.live.state === 'IDLE') this.live.startIso = new Date().toISOString();
+      this.live.state = 'RUNNING';
+      this.wakeLock.setActive(true);
+      document.getElementById('btn-live-start').disabled = true;
+      document.getElementById('btn-live-pause').disabled = false;
+      this._applyCurrentErgTarget(true);
+    },
+
+    togglePauseLive() {
+      if (this.live.state === 'RUNNING') {
+        this.live.state = 'PAUSED';
+        this.wakeLock.setActive(false);
+        document.getElementById('btn-live-pause').textContent = 'Reprendre';
+      } else if (this.live.state === 'PAUSED') {
+        this.live.state = 'RUNNING';
+        this.wakeLock.setActive(true);
+        document.getElementById('btn-live-pause').textContent = 'Pause';
+        this._applyCurrentErgTarget(true);
+      }
+    },
+
+    _applyCurrentErgTarget(force = false) {
+      const seg = this.live.segments[this.live.segIdx];
+      if (!seg) return 0;
+      const mult = Math.max(0.75, 1 + this.live.ergManualOffsetPct);
+      const targetW = seg.baseTargetWatts === 0 ? 0 : Math.round(seg.currentTargetWatts * mult);
+      this.ftms.setTargetPower(targetW, force);
+      document.getElementById('live-erg-target').textContent = `${targetW} W`;
+      const netPct = Math.round(((targetW / Math.max(1, seg.baseTargetWatts)) - 1) * 100);
+      document.getElementById('live-erg-offset').textContent = (seg.baseTargetWatts > 0 && netPct !== 0)
+        ? `${netPct > 0 ? '+' : ''}${netPct}%` : '';
+      return targetW;
+    },
+
+    _startMasterLoop() {
+      setInterval(() => {
+        const now = performance.now();
+        if (this.simActive) {
+          const curSeg = this.live.segments[this.live.segIdx];
+          let simW = parseInt(document.getElementById('sim-w').value, 10);
+          if (this.simFollowErg && curSeg && this.live.state === 'RUNNING') {
+            const mult = Math.max(0.75, 1 + this.live.ergManualOffsetPct);
+            const tgt = curSeg.baseTargetWatts === 0 ? 0 : Math.round(curSeg.currentTargetWatts * mult);
+            simW = tgt > 0 ? Math.max(0, tgt + Math.round((Math.random() - 0.5) * 4)) : 0;
+            document.getElementById('sim-w').value = simW;
+            document.getElementById('sim-w-val').textContent = `${simW} W`;
+          }
+          const simCad = simW > 0 ? parseInt(document.getElementById('sim-cad').value, 10) : 0;
+          const simHr = parseInt(document.getElementById('sim-hr').value, 10);
+
+          this.sensor.watts = simW;
+          this.sensor.cadence = simCad;
+          this.sensor.speedMs = simW > 0 ? (8 + Math.cbrt(simW) * 4.2) / 3.6 : 0;
+          this.sensor.hr = simHr;
+
+          if (simHr >= 45) {
+            const meanRr = 60000 / simHr;
+            const beats = Math.max(1, Math.round(simHr / 60));
+            for (let b = 0; b < beats; b++) {
+              const rr = meanRr + (Math.random() - 0.5) * (simW === 0 ? 46 : 16);
+              this._pulseRR(rr);
+              if (this.live.state === 'RUNNING') {
+                this.live.rrMsArr.push(Math.round(rr));
+                if (curSeg && curSeg.lsctPart === 'REST60') this.live.lsctRrRest60s.push(rr);
+              }
+            }
+          }
+        } else {
+          if (now - this.sensor.lastFtmsMs > 3000) { this.sensor.watts = 0; this.sensor.cadence = 0; this.sensor.speedMs = 0; }
+          if (now - this.sensor.lastHrMs > 3000) this.sensor.hr = 0;
+        }
+
+        this.watts3sBuf.push(this.sensor.watts);
+        if (this.watts3sBuf.length > 3) this.watts3sBuf.shift();
+
+        if (this.live.state === 'RUNNING') this._tickLiveSecond();
+        this._renderLiveHud();
+      }, 1000);
+    },
+
+    _tickLiveSecond() {
+      const L = this.live;
+      const seg = L.segments[L.segIdx];
+      if (!seg) { this.openFinishModal(); return; }
+
+      const w = Math.round(this.sensor.watts);
+      const hr = Math.round(this.sensor.hr);
+      const cad = Math.round(this.sensor.cadence);
+      const spdCmS = Math.round(this.sensor.speedMs * 100);
+
+      const wbal = L.wbalTracker.step(w, 1);
+      L.wattsArr.push(w); L.hrArr.push(hr); L.cadArr.push(cad);
+      L.speedCmSArr.push(spdCmS); L.wbalArr.push(wbal);
+
+      // Accumulation bTRIMP en direct (utile surtout en mode Cardio seul)
+      if (hr > 35) {
+        const span = Math.max(20, (this.profile.hrMax || 190) - (this.profile.hrRest || 50));
+        const dHr = CE.MathUtils.clamp((hr - (this.profile.hrRest || 50)) / span, 0, 1);
+        const a = this.profile.sex === 'F' ? 0.86 : 0.64;
+        const b = this.profile.sex === 'F' ? 1.67 : 1.92;
+        L.liveTrimp += (1 / 60) * dHr * a * Math.exp(b * dHr);
+      }
+
+      if (L.totalElapsed >= 600 && L.totalElapsed < 1200 && hr > 40 && w > 50) {
+        L.efRefSamples.push(w / hr);
+        L.efRef = CE.MathUtils.mean(L.efRefSamples);
+      }
+      if (seg.lsctPart) { L.lsctWatts.push(w); L.lsctHr.push(hr); }
+
+      this._applyCurrentErgTarget(false);
+      const remSec = Math.max(0, seg.durationSec - L.segElapsed);
+
+      // Autorégulation ERG active uniquement quand un flux puissance existe (FTMS ou Simu)
+      if (!seg.lsctPart && (this.ftms.connected || this.simActive)) {
+        const evt = L.autoReg.step({
+          elapsedSec: L.totalElapsed, watts: w, hr, cadence: cad,
+          wbalPct: L.wbalTracker.getPct(), domain: seg.domain, isRecovery: seg.isRecovery,
+          plannedTargetWatts: seg.baseTargetWatts, remainingIntervalSec: remSec, totalIntervalSec: seg.durationSec
+        });
+        if (evt.action !== 'NONE') this._handleAutoregEvent(evt, seg);
+      }
+
+      L.totalElapsed += 1;
+      L.segElapsed += 1;
+
+      if (L.segElapsed >= seg.durationSec) {
+        const finishedPart = seg.lsctPart;
+        L.segIdx += 1; L.segElapsed = 0;
+        if (finishedPart === 'S2') this._showLsctRpePrompt();
+        else if (finishedPart === 'REST60' && !L.lsctDone) this._finalizeMiniLsct();
+
+        const nextSeg = L.segments[L.segIdx];
+        if (!nextSeg) { this.openFinishModal(); return; }
+        if (nextSeg.promptRpeOnStart && (this.ftms.connected || this.simActive)) this._showInterSetRpePrompt();
+        this._applyCurrentErgTarget(true);
+      }
+      this._drawWorkoutProfileCanvas(document.getElementById('live-canvas'), L.segments, L);
+    },
+
+    _handleAutoregEvent(evt, curSeg) {
+      const L = this.live;
+      const banner = document.getElementById('banner-autoreg');
+      const msg = document.getElementById('autoreg-msg');
+      const undoBtn = document.getElementById('btn-autoreg-undo');
+      const applyBtn = document.getElementById('btn-autoreg-apply');
+
+      applyBtn.style.display = 'none';
+      undoBtn.style.display = 'inline-block';
+      banner.className = 'live-banner visible banner-autoreg';
+
+      if (evt.action === 'ERG_EMERGENCY_RECOVERY') {
+        banner.className = 'live-banner visible banner-danger';
+        const prevW = curSeg.currentTargetWatts;
+        curSeg.currentTargetWatts = evt.newTargetWatts;
+        L.lastAutoregUndo = () => { curSeg.currentTargetWatts = prevW; this._applyCurrentErgTarget(true); };
+        msg.textContent = evt.reason;
+        this._applyCurrentErgTarget(true);
+      } else if (evt.action === 'REDUCE_ERG') {
+        const prevRed = L.autoReg.cumulativeReductionPct + evt.deltaPct;
+        const snapshot = L.segments.map(s => s.currentTargetWatts);
+        for (let i = L.segIdx; i < L.segments.length; i++) {
+          if (!L.segments[i].isRecovery && !L.segments[i].lsctPart) {
+            L.segments[i].currentTargetWatts = Math.round(L.segments[i].baseTargetWatts * (1 - L.autoReg.cumulativeReductionPct));
+          }
+        }
+        L.lastAutoregUndo = () => {
+          L.autoReg.cumulativeReductionPct = Math.max(0, prevRed);
+          L.segments.forEach((s, idx) => { s.currentTargetWatts = snapshot[idx]; });
+          this._applyCurrentErgTarget(true);
+        };
+        msg.textContent = evt.reason;
+        this._applyCurrentErgTarget(true);
+      } else if (evt.action === 'EXTEND_REST') {
+        curSeg.durationSec += evt.extendRestSec;
+        L.lastAutoregUndo = () => { curSeg.durationSec = Math.max(10, curSeg.durationSec - evt.extendRestSec); };
+        msg.textContent = evt.reason;
+      } else if (evt.action === 'ALERT_THERMAL_HYDRATION') {
+        undoBtn.style.display = 'none';
+        msg.textContent = evt.reason;
+        setTimeout(() => banner.classList.remove('visible'), 12000);
+      } else if (evt.action === 'STOP_BLOCK' || evt.action === 'DROP_LAST_SET') {
+        banner.className = 'live-banner visible banner-danger';
+        const savedSegs = [...L.segments];
+        const cooldown = L.segments[L.segments.length - 1];
+        L.segments = L.segments.slice(0, L.segIdx + 1).concat(cooldown && cooldown.label.includes('calme') ? [cooldown] : []);
+        L.lastAutoregUndo = () => { L.segments = savedSegs; };
+        msg.textContent = evt.reason;
+      } else if (evt.action === 'SUGGEST_INCREASE') {
+        undoBtn.style.display = 'none';
+        applyBtn.style.display = 'inline-block';
+        msg.textContent = evt.reason;
+        applyBtn.onclick = () => {
+          for (let i = L.segIdx; i < L.segments.length; i++) {
+            if (!L.segments[i].isRecovery && !L.segments[i].lsctPart) {
+              L.segments[i].currentTargetWatts = Math.round(L.segments[i].currentTargetWatts * (1 + evt.deltaPct));
+            }
+          }
+          banner.classList.remove('visible');
+          this._applyCurrentErgTarget(true);
+        };
+      }
+    },
+
+    _showLsctRpePrompt() {
+      document.getElementById('lsct-prompt-msg').textContent = 'Palier 2 terminé ! Arrête de pédaler 60 s (mesure HRR60 + RR) et saisis ton RPE :';
+      document.getElementById('lsct-rpe-controls').style.display = 'flex';
+      document.getElementById('lsct-overreach-controls').style.display = 'none';
+      document.getElementById('banner-lsct').classList.add('visible');
+    },
+
+    async _finalizeMiniLsct() {
+      const L = this.live;
+      L.lsctDone = true;
+      const rpeSub = L.lsctRpeSub ?? (parseFloat(document.getElementById('in-lsct-rpe').value) || 4.0);
+      const padTo = (arr, len) => {
+        const out = [...arr], fill = out.length ? out[out.length - 1] : 0;
+        while (out.length < len) out.push(fill);
+        return out;
+      };
+      const extracted = CE.ReadinessModel.extractMiniLsct(
+        { watts: padTo(L.lsctWatts, 660), hr: padTo(L.lsctHr, 660) }, rpeSub, L.lsctRrRest60s
+      );
+      if (!extracted.valid) { document.getElementById('banner-lsct').classList.remove('visible'); return; }
+      const prevTests = await this.hub.getAllLsct();
+      const evalRes = CE.ReadinessModel.evaluateMiniLsct(extracted, prevTests, this.currentDecision?.components?.zSubj || 0);
+      await this.hub.addLsct({ dateIso: new Date().toISOString(), ...extracted, ...evalRes });
+
+      document.getElementById('lsct-rpe-controls').style.display = 'none';
+      const summary = `FC ${extracted.hrSub} bpm · EF ${extracted.efLsct} · HRR60 ${extracted.hrr60} bpm · ln(rMSSD) ${extracted.lnRmssd60s ?? '—'}`;
+      if (evalRes.overreachingAlert) {
+        document.getElementById('lsct-prompt-msg').textContent = `ALERTE OVERREACHING (${summary}) — FC basse + RPE/fatigue élevés.`;
+        document.getElementById('lsct-overreach-controls').style.display = 'flex';
+        document.getElementById('banner-lsct').classList.add('visible');
+      } else {
+        document.getElementById('lsct-prompt-msg').textContent = `Mini-LSCT validé : ${summary}`;
+        document.getElementById('lsct-overreach-controls').style.display = 'none';
+        document.getElementById('banner-lsct').classList.add('visible');
+        setTimeout(() => document.getElementById('banner-lsct').classList.remove('visible'), 9000);
+      }
+    },
+
+    _showInterSetRpePrompt() {
+      const b = document.getElementById('banner-rpe');
+      b.classList.add('visible');
+      if (this.live.rpeTimer) clearTimeout(this.live.rpeTimer);
+      this.live.rpeTimer = setTimeout(() => b.classList.remove('visible'), 15000);
+    },
+
+    _hideLiveBanners() {
+      ['banner-autoreg', 'banner-lsct', 'banner-rpe'].forEach(id => document.getElementById(id).classList.remove('visible'));
+    },
+
+    _renderLiveHud() {
+      const L = this.live;
+      const w3s = Math.round(CE.MathUtils.mean(this.watts3sBuf));
+      const dom = CE.CapacityModel.classifyDomain(w3s, this.profile);
+      const col = domainColor(dom);
+
+      document.getElementById('live-watts').innerHTML = `${w3s} <span style="font-size:1.1rem;color:var(--muted)">W</span>`;
+      document.getElementById('live-watts').style.color = col;
+      document.getElementById('box-watts').style.borderColor = col;
+      document.getElementById('live-domain-badge').textContent = dom;
+      document.getElementById('live-domain-badge').style.color = col;
+
+      // Tuile Cardio + coloration dynamique de zone FC
+      const hr = this.sensor.hr;
+      const hrDom = classifyHrDomain(hr, this.profile);
+      const hrCol = hr > 40 ? domainColor(hrDom) : 'var(--border)';
+      document.getElementById('live-hr').innerHTML = `${hr > 0 ? hr : '—'} <span style="font-size:1.1rem;color:var(--muted)">bpm</span>`;
+      document.getElementById('live-hr').style.color = hr > 40 ? hrCol : 'var(--text)';
+      document.getElementById('box-hr').style.borderColor = hr > 40 ? hrCol : 'var(--border)';
+      document.getElementById('live-hr-zone-badge').textContent = hr > 40 ? hrDom : '—';
+      document.getElementById('live-hr-zone-badge').style.color = hr > 40 ? hrCol : 'var(--muted)';
+      document.getElementById('live-trimp').textContent = L.liveTrimp.toFixed(1);
+
+      document.getElementById('live-cad').innerHTML = `${this.sensor.cadence} <span style="font-size:1.1rem;color:var(--muted)">RPM</span>`;
+
+      const efLive = (hr > 40 && w3s > 30) ? (w3s / hr) : null;
+      document.getElementById('live-ef').textContent = efLive ? efLive.toFixed(2) : '—';
+      if (L.efRef && efLive) {
+        const drift = ((L.efRef - efLive) / L.efRef) * 100;
+        document.getElementById('live-drift').textContent = `(${drift >= 0 ? '+' : ''}${drift.toFixed(1)}%)`;
+      } else {
+        document.getElementById('live-drift').textContent = '';
+      }
+
+      const kj = L.wattsArr.reduce((s, v) => s + v, 0) / 1000;
+      document.getElementById('live-kj').textContent = `${Math.round(kj)} kJ`;
+      document.getElementById('live-rel-kj').textContent = `${(kj / this.profile.massKg).toFixed(1)} kJ/kg`;
+      document.getElementById('live-elapsed').textContent = formatMMSS(L.totalElapsed);
+
+      const seg = L.segments[L.segIdx];
+      if (seg) {
+        document.getElementById('live-seg-label').textContent = seg.label;
+        document.getElementById('live-seg-index').textContent = `${L.segIdx + 1} / ${L.segments.length}`;
+        document.getElementById('live-seg-rem').textContent = formatMMSS(seg.durationSec - L.segElapsed);
+        document.getElementById('live-hr-target').textContent = `Cible FC : ${seg.hrTarget.label}`;
+        const nxt = L.segments[L.segIdx + 1];
+        const hrOnly = !this.hasPowerEquipment() && !this.ftms.connected && !this.simActive;
+        document.getElementById('live-next-seg').textContent = nxt
+          ? (hrOnly ? `Suiv : ${nxt.domain}` : `Suiv : ${nxt.currentTargetWatts} W`)
+          : 'Fin';
+        document.getElementById('live-cad-target').textContent = seg.targetCadenceRpm ? `Cible ${seg.targetCadenceRpm[0]}–${seg.targetCadenceRpm[1]} RPM` : 'Cadence libre';
+      }
+
+      const wbal = L.wbalTracker ? L.wbalTracker.wbal : this.profile.wPrime;
+      const pct = Math.round((wbal / Math.max(1, this.profile.wPrime)) * 100);
+      document.getElementById('live-wbal-text').textContent = `${(wbal / 1000).toFixed(1)} / ${(this.profile.wPrime / 1000).toFixed(1)} kJ (${pct} %)`;
+      const fill = document.getElementById('live-wbal-fill');
+      fill.style.width = `${pct}%`;
+      fill.style.background = pct < 20
+        ? 'linear-gradient(90deg, #dc2626, #f87171)'
+        : (pct < 45 ? 'linear-gradient(90deg, #d97706, #facc15)' : 'linear-gradient(90deg, #a855f7, #38bdf8)');
+    },
+
+    /* ---------------- CLÔTURE, SAUVEGARDE & EXPORT .TCX ---------------- */
+    openFinishModal() {
+      const L = this.live;
+      if (L.wattsArr.length < 5) { alert('Séance trop courte (moins de 5 secondes) pour être enregistrée.'); return; }
+      L.state = 'FINISHED';
+      this.wakeLock.setActive(false);
+      this.ftms.setTargetPower(Math.round(this.profile.cp * 0.45), true);
+
+      const streams = {
+        watts: new Uint16Array(L.wattsArr), hr: new Uint8Array(L.hrArr),
+        cadence: new Uint8Array(L.cadArr), speedCmS: new Uint16Array(L.speedCmSArr),
+        wbal: new Float32Array(L.wbalArr), rrMs: new Uint16Array(L.rrMsArr)
+      };
+
+      const hasPowerData = L.wattsArr.some(v => v > 15);
+      const load = CE.LoadModel.computeSessionLoad(streams, this.profile, 5);
+
+      // En mode Cardio seul : répartit les minutes par zones FC pour le résumé
+      let zonesMin = load.zonesMin;
+      if (!hasPowerData) {
+        let h1 = 0, h2 = 0, h3 = 0;
+        for (const bpm of L.hrArr) {
+          if (bpm <= 35) continue;
+          const d = classifyHrDomain(bpm, this.profile);
+          if (d === 'Z1') h1++; else if (d === 'Z2') h2++; else h3++;
+        }
+        zonesMin = { z1: Math.round((h1 / 60) * 10) / 10, z2: Math.round((h2 / 60) * 10) / 10, z3: Math.round((h3 / 60) * 10) / 10 };
+      }
+
+      const dec = hasPowerData ? CE.DurabilityModel.computeDecoupling(streams, this.profile) : { decouplingPct: null };
+      const mmp = hasPowerData ? CE.DurabilityModel.computeFreshVsFatiguedMmp(streams.watts, this.profile.massKg) : { fresh: {}, fatigued: {} };
+      const meanW = CE.MathUtils.mean(streams.watts);
+      const validHr = Array.from(streams.hr).filter(v => v > 40);
+      const meanHr = validHr.length ? CE.MathUtils.mean(validHr) : 0;
+      const ef = (hasPowerData && meanHr > 0) ? Math.round((meanW / meanHr) * 1000) / 1000 : null;
+
+      this.pendingSave = {
+        streams, load, zonesMin, hasPowerData, meanHr: Math.round(meanHr), dec, mmp, ef,
+        startIso: L.startIso || new Date().toISOString(),
+        archetype: hasPowerData ? (L.workout?.archetype || 'LIBRE') : `${L.workout?.archetype || 'CARDIO'} (FC)`,
+        hasLsct: L.lsctDone
+      };
+
+      document.getElementById('sum-subtitle').textContent = `${this.pendingSave.archetype} · ${this.pendingSave.startIso.slice(0, 16).replace('T', ' ')}`;
+      document.getElementById('sum-dur').textContent = formatMMSS(load.durationSec);
+      document.getElementById('sum-k2-lbl').textContent = hasPowerData ? 'Travail' : 'FC moyenne';
+      document.getElementById('sum-kj').textContent = hasPowerData ? `${load.totalKj} kJ` : `${this.pendingSave.meanHr || '—'} bpm`;
+      document.getElementById('sum-trimp').textContent = load.bTrimp;
+      document.getElementById('sum-zones').textContent = `${Math.round(zonesMin.z1)}/${Math.round(zonesMin.z2)}/${Math.round(zonesMin.z3)}m`;
+      document.getElementById('sum-dec').textContent = dec.decouplingPct !== null ? `${dec.decouplingPct}%` : 'N/A';
+      document.getElementById('sum-eload').textContent = hasPowerData ? load.eLoad3 : Math.round(load.luTrimp);
+      document.getElementById('summary-modal').classList.add('open');
+    },
+
+    async savePendingSession() {
+      const p = this.pendingSave;
+      if (!p) return;
+      const rpe = parseFloat(document.getElementById('sum-rpe-input').value) || 5;
+      const load = CE.LoadModel.computeSessionLoad(p.streams, this.profile, rpe);
+      const sessionId = `live_${Date.now()}`;
+      const fingerprint = `${p.startIso.slice(0, 16)}_${load.durationSec}_${Math.round(load.totalKj)}`;
+      const src = this.simActive ? 'SIM' : (this.ftms.connected ? 'BLE_FTMS' : 'BLE_HR');
+
+      const meta = {
+        sessionId, fingerprint, source: src, archetype: p.archetype,
+        dateIso: p.startIso, dateDay: p.startIso.slice(0, 10),
+        durationSec: load.durationSec,
+        totalKj: p.hasPowerData ? load.totalKj : 0,
+        relKj: p.hasPowerData ? load.relKj : 0,
+        zonesMin: p.zonesMin,
+        eLoad3: p.hasPowerData ? load.eLoad3 : 0,
+        bTrimp: load.bTrimp, luTrimp: load.luTrimp,
+        sRpe: load.sRpe, sRpeEstimated: false,
+        ef: p.ef, decouplingPct: p.dec.decouplingPct, hasLsct: p.hasLsct
+      };
+      await this.hub.saveSessionAtomic(meta, p.streams, { sessionId, dateIso: p.startIso, fresh: p.mmp.fresh, fatigued: p.mmp.fatigued });
+      document.getElementById('summary-modal').classList.remove('open');
+      this.pendingSave = null;
+      await this.refreshPrepAndHub();
+      this._switchTab('history');
+    },
+
+    exportTcxFromStreams(meta, streams) {
+      const startMs = new Date(meta.dateIso).getTime();
+      const n = streams.watts.length;
+      let dist = 0;
+      const pts = [];
+      for (let i = 0; i < n; i++) {
+        const spdMs = (streams.speedCmS?.[i] || 0) / 100;
+        dist += spdMs;
+        const hrBlock = streams.hr?.[i] > 30 ? `<HeartRateBpm><Value>${streams.hr[i]}</Value></HeartRateBpm>` : '';
+        pts.push(`<Trackpoint><Time>${new Date(startMs + i * 1000).toISOString()}</Time><DistanceMeters>${dist.toFixed(1)}</DistanceMeters>${hrBlock}<Cadence>${streams.cadence?.[i] || 0}</Cadence><Extensions><ns3:TPX><ns3:Speed>${spdMs.toFixed(2)}</ns3:Speed><ns3:Watts>${streams.watts[i]}</ns3:Watts></ns3:TPX></Extensions></Trackpoint>`);
+      }
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2"><Activities><Activity Sport="Biking"><Id>${meta.dateIso}</Id><Lap StartTime="${meta.dateIso}"><TotalTimeSeconds>${n}</TotalTimeSeconds><DistanceMeters>${dist.toFixed(1)}</DistanceMeters><Calories>${Math.round(meta.totalKj || meta.bTrimp * 5)}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod><Track>${pts.join('')}</Track></Lap><Notes>CyclingLab ${meta.archetype || ''}</Notes></Activity></Activities></TrainingCenterDatabase>`;
+      this._downloadBlob(new Blob([xml], { type: 'application/vnd.garmin.tcx+xml' }), `CyclingLab_${meta.dateIso.slice(0, 10)}.tcx`);
+    },
+
+    _downloadBlob(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    },
+
+    _switchTab(tabName) {
+      document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+      document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${tabName}`));
+      if (tabName === 'prep' && this.currentAdapted) {
+        this._drawWorkoutProfileCanvas(document.getElementById('preview-canvas'), flattenWorkout(this.currentAdapted.workout, this.profile), null);
+      } else if (tabName === 'live' && this.live.segments.length) {
+        this._drawWorkoutProfileCanvas(document.getElementById('live-canvas'), this.live.segments, this.live);
+      } else if (tabName === 'history' && this.charts) {
+        this.charts.resizeAll();
+      }
+    },
+
+    _toggleSimulator(forceState = null) {
+      this.simActive = forceState !== null ? forceState : !this.simActive;
+      document.getElementById('dot-sim').className = this.simActive ? 'dot sim' : 'dot';
+      document.getElementById('lbl-sim').textContent = this.simActive ? 'Simu : ON' : 'Simu';
+      document.getElementById('btn-toggle-sim').classList.toggle('sim-on', this.simActive);
+      document.getElementById('sim-drawer').classList.toggle('active', this.simActive);
+      this._updateLiveSourceBadge();
+    },
+
+    /* ---------------- FORMULAIRE PROFIL ÉTENDU ---------------- */
+    _renderProfileForm() {
+      const p = this.profile;
+      document.getElementById('prof-firstname').value = p.firstName || '';
+      document.getElementById('prof-age').value = p.age || 30;
+      document.getElementById('prof-mass').value = p.massKg || 70;
+      document.getElementById('prof-height').value = p.heightCm || 175;
+      document.getElementById('prof-sex').value = p.sex || 'M';
+      document.getElementById('prof-discipline').value = p.discipline || 'road';
+      document.getElementById('prof-sessions').value = p.sessionsPerWeek || 4;
+      document.getElementById('prof-hours').value = p.weeklyHours || 6;
+
+      document.getElementById('prof-hr-rest').value = p.hrRest || 52;
+      document.getElementById('prof-hr-max').value = p.hrMax || 187;
+      document.getElementById('prof-hr-lt1').value = p.hrLt1 || 149;
+      document.getElementById('prof-hr-cp').value = p.hrCp || 171;
+      document.getElementById('prof-cp').value = p.cp || 210;
+      document.getElementById('prof-wprime').value = p.wPrime || 18000;
+      document.getElementById('prof-lt1').value = p.lt1 || 164;
+      document.getElementById('prof-kappa').value = p.kappa ?? 1.0;
+
+      document.getElementById('prof-hrmax-tag').innerHTML = p.hrMaxEstimated
+        ? '<span class="badge-soft estimated">Estimée</span>'
+        : '<span class="badge-soft verified">Mesurée</span>';
+
+      const calBadge = document.getElementById('prof-cal-status');
+      calBadge.textContent = p.cpEstimated ? 'Puissance estimée' : `Calibré (${p.cpSource || 'OK'})`;
+      calBadge.className = p.cpEstimated ? 'badge-soft estimated' : 'badge-soft verified';
+
+      // Cartes Matériel cliquables
+      const eqGrid = document.getElementById('prof-equipment-grid');
+      eqGrid.innerHTML = OB.EQUIPMENT_ITEMS.map(item => {
+        const on = Boolean(p.equipment?.[item.key]);
+        return `
+          <button type="button" class="choice-card ${on ? 'selected' : ''}" data-prof-eq="${item.key}">
+            <div class="choice-card-title"><span>${item.title.split(' (')[0]}</span><span>${on ? '✓' : ''}</span></div>
+            <div class="choice-card-sub">${item.sub}</div>
+          </button>`;
+      }).join('');
+
+      // Cartes Autres sports cliquables
+      const spGrid = document.getElementById('prof-othersports-grid');
+      spGrid.innerHTML = OB.OTHER_SPORTS.map(sp => {
+        const on = (p.otherSports || []).includes(sp.id);
+        return `
+          <button type="button" class="choice-card ${on ? 'selected' : ''}" data-prof-other="${sp.id}">
+            <div class="choice-card-title"><span>${sp.title}</span><span>${on ? '✓' : ''}</span></div>
+          </button>`;
+      }).join('');
+    },
+
+    async _seedDemoData() {
+      const cp = this.profile.cp, wp = this.profile.wPrime, now = Date.now(), baseLsct = [];
+      for (let d = 34; d >= 0; d--) {
+        const dt = new Date(now - d * 86400000), iso = dt.toISOString(), day = iso.slice(0, 10), dow = dt.getDay();
+        if (![2, 4, 6, 0].includes(dow)) continue;
+        const fp = `demo_${day}`;
+        if (await this.hub.hasFingerprint(fp)) continue;
+
+        const isZ3 = dow === 2, isLong = dow === 6 || dow === 0;
+        const dur = isLong ? 5400 : 3900;
+        const z1 = isLong ? 80 : 42, z2 = dow === 4 ? 22 : (isLong ? 10 : 8), z3 = isZ3 ? 15 : 0;
+        const totalKj = Math.round((cp * (isZ3 ? 0.80 : 0.72) * dur) / 1000);
+        const progress = (35 - d) / 35;
+        const sessionId = `demo_${day}_${dow}`;
+        const fresh = {
+          5: Math.round(cp * 3.1), 15: Math.round(cp * 2.4), 60: Math.round(cp + wp / 60 * 0.95),
+          180: Math.round(cp + wp / 180 * (0.94 + 0.05 * progress)),
+          300: Math.round(cp + wp / 300 * (0.95 + 0.05 * progress)),
+          720: Math.round(cp + wp / 720 * (0.96 + 0.04 * progress)),
+          1200: Math.round(cp + wp / 1200 * (0.96 + 0.04 * progress))
+        };
+        const fatigued = isLong ? Object.fromEntries(Object.entries(fresh).map(([k, v]) => [k, Math.round(v * (0.88 + 0.06 * progress))])) : {};
+        const meta = {
+          sessionId, fingerprint: fp, source: 'DEMO',
+          archetype: isZ3 ? 'VO2MAX_INTERMITTENT' : (isLong ? 'ENDURANCE_Z1' : 'SWEETSPOT_CP_EXT'),
+          dateIso: iso, dateDay: day, durationSec: dur, totalKj,
+          relKj: Math.round((totalKj / this.profile.massKg) * 10) / 10,
+          zonesMin: { z1, z2, z3 }, eLoad3: Math.round(z1 + 2 * z2 + 4.5 * z3),
+          bTrimp: Math.round(isZ3 ? 115 : (isLong ? 125 : 85)), luTrimp: Math.round(z1 + 2 * z2 + 3 * z3),
+          sRpe: Math.round((isZ3 ? 8 : (dow === 4 ? 6.5 : 4.5)) * (dur / 60)), sRpeEstimated: false,
+          ef: Math.round((1.36 + 0.08 * progress) * 100) / 100,
+          decouplingPct: isLong ? Math.round((5.8 - 2.6 * progress) * 10) / 10 : null, hasLsct: dow === 2
+        };
+        const emptySt = { watts: new Uint16Array(0), hr: new Uint8Array(0), cadence: new Uint8Array(0), speedCmS: new Uint16Array(0), wbal: new Float32Array(0), rrMs: new Uint16Array(0) };
+        await this.hub.saveSessionAtomic(meta, emptySt, { sessionId, dateIso: iso, fresh, fatigued });
+
+        if (dow === 2) {
+          const isOv = d >= 12 && d <= 16, isAd = d <= 7;
+          const hrSub = isOv ? 145 : (isAd ? 146 : 151), rpeSub = isOv ? 6.0 : (isAd ? 3.5 : 4.2);
+          const hrr60 = isOv ? 27 : (isAd ? 39 : 33), pSub = Math.round(0.75 * cp);
+          const test = { dateIso: iso, pSub, hrSub, efLsct: Math.round((pSub / hrSub) * 1000) / 1000, rpeSub, hrr60, lnRmssd60s: isOv ? 3.25 : (isAd ? 3.92 : 3.55) };
+          const ev = CE.ReadinessModel.evaluateMiniLsct(test, baseLsct, isOv ? -1.2 : 0.3);
+          baseLsct.push(test);
+          await this.hub.addLsct({ ...test, ...ev });
+        }
+      }
+      await this.refreshPrepAndHub();
+    },
+
+    /* ---------------- LIAISONS UI ---------------- */
+    _bindUI() {
+      document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => this._switchTab(b.dataset.tab)));
+
+      document.querySelectorAll('[data-set-mode]').forEach(b => {
+        b.addEventListener('click', () => this._setUiMode(b.dataset.setMode));
+      });
+
+      const launchTour = () => window.UiHelp?.startTour({ onSwitchTab: (t) => this._switchTab(t) });
+      document.getElementById('btn-start-tour').addEventListener('click', launchTour);
+      document.getElementById('btn-relaunch-tour').addEventListener('click', launchTour);
+      document.getElementById('btn-relaunch-onboarding').addEventListener('click', () => this.openOnboarding(true));
+
+      // BLE, WakeLock, Simulateur
+      document.getElementById('btn-ble-ftms').addEventListener('click', async () => {
+        try { await this.ftms.connect(); this._toggleSimulator(false); } catch (e) { alert(e.message); }
+      });
+      document.getElementById('btn-ble-hr').addEventListener('click', async () => {
+        try { await this.hrBle.connect(); this._toggleSimulator(false); } catch (e) { alert(e.message); }
+      });
+      document.getElementById('btn-wake-lock').addEventListener('click', () => this.wakeLock.setActive(!this.wakeLock.desired));
+      document.getElementById('btn-toggle-sim').addEventListener('click', () => this._toggleSimulator());
+
+      // Check-in subjectif
+      ['q1', 'q2', 'q3', 'q4'].forEach(k => {
+        document.getElementById(`in-${k}`).addEventListener('input', (e) => {
+          document.getElementById(`val-${k}`).textContent = `${e.target.value} / 5`;
+          this.refreshPrepAndHub();
+        });
+      });
+      document.getElementById('btn-save-checkin').addEventListener('click', async () => {
+        const q = ['q1', 'q2', 'q3', 'q4'].map(k => parseFloat(document.getElementById(`in-${k}`).value));
+        const subjScore = CE.ReadinessModel.computeSubjectiveScore({ sleep: q[0], legs: q[1], stressInv: q[2], motivation: q[3] });
+        const hrvRaw = parseFloat(document.getElementById('in-hrv').value);
+        await this.hub.saveDailyLog({
+          date: todayIsoDate(), q, subjScore,
+          morningHrv: Number.isFinite(hrvRaw) ? hrvRaw : null,
+          otherSrpe: parseInt(document.getElementById('in-other-srpe').value, 10) || 0
+        });
+        await this.refreshPrepAndHub();
+      });
+
+      ['sel-archetype', 'in-avail-min', 'sel-lsct'].forEach(id => {
+        document.getElementById(id).addEventListener('change', () => this.refreshPrepAndHub());
+      });
+
+      document.getElementById('btn-launch-workout').addEventListener('click', () => {
+        this.loadWorkoutIntoLive(this.currentAdapted);
+      });
+
+      // Cockpit Live
+      document.getElementById('btn-live-start').addEventListener('click', () => this.startLiveWorkout());
+      document.getElementById('btn-live-pause').addEventListener('click', () => this.togglePauseLive());
+      document.getElementById('btn-live-skip').addEventListener('click', () => {
+        if (this.live.segments[this.live.segIdx]) this.live.segElapsed = this.live.segments[this.live.segIdx].durationSec;
+      });
+      document.getElementById('btn-live-ext-rest').addEventListener('click', () => {
+        if (this.live.segments[this.live.segIdx]) this.live.segments[this.live.segIdx].durationSec += 30;
+      });
+      document.getElementById('btn-erg-minus').addEventListener('click', () => {
+        this.live.ergManualOffsetPct = Math.max(-0.20, this.live.ergManualOffsetPct - 0.03);
+        this._applyCurrentErgTarget(true);
+      });
+      document.getElementById('btn-erg-plus').addEventListener('click', () => {
+        this.live.ergManualOffsetPct = Math.min(0.15, this.live.ergManualOffsetPct + 0.03);
+        this._applyCurrentErgTarget(true);
+      });
+      document.getElementById('btn-live-finish').addEventListener('click', () => this.openFinishModal());
+      document.getElementById('btn-autoreg-undo').addEventListener('click', () => {
+        if (this.live.lastAutoregUndo) this.live.lastAutoregUndo();
+        this.live.lastAutoregUndo = null;
+        document.getElementById('banner-autoreg').classList.remove('visible');
+      });
+
+      // Mini-LSCT & RPE inter-séries
+      document.getElementById('btn-validate-lsct-rpe').addEventListener('click', () => {
+        this.live.lsctRpeSub = parseFloat(document.getElementById('in-lsct-rpe').value) || 4.0;
+        document.getElementById('lsct-rpe-controls').style.display = 'none';
+        document.getElementById('lsct-prompt-msg').textContent = `RPE ${this.live.lsctRpeSub} enregistré — fin de la mesure HRR60 / RR...`;
+      });
+      document.getElementById('btn-switch-z1').addEventListener('click', () => {
+        const z1W = Math.round(0.80 * this.profile.lt1);
+        for (let i = this.live.segIdx; i < this.live.segments.length; i++) {
+          Object.assign(this.live.segments[i], { domain: 'Z1', baseTargetWatts: z1W, currentTargetWatts: z1W, label: 'Bascule Z1 douce (Alerte LSCT)' });
+        }
+        document.getElementById('banner-lsct').classList.remove('visible');
+        this._applyCurrentErgTarget(true);
+      });
+      document.getElementById('btn-dismiss-lsct').addEventListener('click', () => document.getElementById('banner-lsct').classList.remove('visible'));
+
+      document.querySelectorAll('[data-rpe-check]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.getElementById('banner-rpe').classList.remove('visible');
+          const nextWork = this.live.segments.slice(this.live.segIdx + 1).find(s => !s.isRecovery);
+          if (!nextWork) return;
+          const evt = this.live.autoReg.handleInterSetRpe(btn.dataset.rpeCheck, nextWork.baseTargetWatts, this.currentDecision?.rd || 70);
+          if (evt.action !== 'NONE') this._handleAutoregEvent(evt, nextWork);
+        });
+      });
+
+      // Simulateur
+      document.getElementById('sim-follow-erg').addEventListener('change', (e) => { this.simFollowErg = e.target.checked; });
+      document.getElementById('sim-w').addEventListener('input', (e) => {
+        this.simFollowErg = false; document.getElementById('sim-follow-erg').checked = false;
+        document.getElementById('sim-w-val').textContent = `${e.target.value} W`;
+      });
+      document.getElementById('sim-cad').addEventListener('input', (e) => { document.getElementById('sim-cad-val').textContent = `${e.target.value} RPM`; });
+      document.getElementById('sim-hr').addEventListener('input', (e) => { document.getElementById('sim-hr-val').textContent = `${e.target.value} bpm`; });
+      document.getElementById('sim-test-spiral').addEventListener('click', () => {
+        document.getElementById('sim-cad').value = 56; document.getElementById('sim-cad-val').textContent = '56 RPM';
+      });
+      document.getElementById('sim-test-drift').addEventListener('click', () => {
+        const nxt = Math.min(198, parseInt(document.getElementById('sim-hr').value, 10) + 18);
+        document.getElementById('sim-hr').value = nxt; document.getElementById('sim-hr-val').textContent = `${nxt} bpm`;
+      });
+      document.getElementById('sim-test-ff60').addEventListener('click', () => {
+        if (this.live.state !== 'RUNNING') return;
+        for (let k = 0; k < 60 && this.live.state === 'RUNNING'; k++) this._tickLiveSecond();
+        this._renderLiveHud();
+      });
+
+      // Import .FIT
+      const dropzone = document.getElementById('fit-dropzone');
+      const fitInput = document.getElementById('in-fit-files');
+      const progWrap = document.getElementById('fit-progress-wrap');
+      const progFill = document.getElementById('fit-progress-fill');
+      const fitLog = document.getElementById('fit-log');
+
+      const handleFitFiles = async (fileList) => {
+        if (!fileList || fileList.length === 0 || !this.fitImporter) return;
+        progWrap.classList.add('active');
+        progFill.style.width = '0%';
+        fitLog.textContent = `Analyse de ${fileList.length} fichier(s)...`;
+        const stats = await this.fitImporter.importBatch(fileList, this.profile, ({ done, total, currentFile }) => {
+          progFill.style.width = `${total > 0 ? Math.round((done / total) * 100) : 100}%`;
+          if (currentFile) fitLog.textContent = `[${done + 1}/${total}] ${currentFile}`;
+        });
+        progFill.style.width = '100%';
+        const parts = [`<strong style="color:var(--green)">${stats.imported} importée(s)</strong>`, `${stats.duplicates} doublon(s)`];
+        if (stats.hrOnly > 0) parts.push(`${stats.hrOnly} FC seule`);
+        if (stats.errors.length > 0) parts.push(`<strong style="color:var(--red)">${stats.errors.length} erreur(s)</strong>`);
+        fitLog.innerHTML = parts.join(' · ');
+        if (stats.imported > 0) await this.refreshPrepAndHub();
+      };
+
+      ['dragenter', 'dragover'].forEach(ev => dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.add('dragover'); }));
+      ['dragleave', 'drop'].forEach(ev => dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); }));
+      dropzone.addEventListener('drop', (e) => handleFitFiles(e.dataTransfer.files));
+      fitInput.addEventListener('change', (e) => { handleFitFiles(e.target.files); e.target.value = ''; });
+
+      // Graphiques & Démo
+      document.getElementById('chart-pd-win').addEventListener('change', (e) => this.charts?.setOptions({ pdWindowDays: parseInt(e.target.value, 10) }));
+      document.getElementById('chart-load-metric').addEventListener('change', (e) => this.charts?.setOptions({ loadMetric: e.target.value }));
+      document.getElementById('chart-load-range').addEventListener('change', (e) => this.charts?.setOptions({ loadRangeDays: parseInt(e.target.value, 10) }));
+      document.getElementById('chart-lsct-view').addEventListener('change', (e) => this.charts?.setOptions({ lsctView: e.target.value }));
+      document.getElementById('btn-seed-demo').addEventListener('click', () => this._seedDemoData());
+      document.getElementById('btn-seed-demo-essential').addEventListener('click', () => this._seedDemoData());
+
+      // Fin de séance & Historique
+      document.getElementById('sum-rpe-input').addEventListener('input', (e) => { document.getElementById('sum-rpe-lbl').textContent = `${e.target.value} / 10`; });
+      document.getElementById('btn-sum-save').addEventListener('click', () => this.savePendingSession());
+      document.getElementById('btn-sum-tcx').addEventListener('click', () => {
+        if (this.pendingSave) this.exportTcxFromStreams({ dateIso: this.pendingSave.startIso, totalKj: this.pendingSave.load.totalKj, bTrimp: this.pendingSave.load.bTrimp, archetype: this.pendingSave.archetype }, this.pendingSave.streams);
+      });
+      document.getElementById('btn-sum-discard').addEventListener('click', () => { document.getElementById('summary-modal').classList.remove('open'); this.pendingSave = null; });
+
+      document.getElementById('sessions-tbody').addEventListener('click', async (e) => {
+        const expId = e.target.dataset.exportId, delId = e.target.dataset.delId;
+        if (expId) {
+          const meta = (await this.hub.getAllMeta()).find(m => m.sessionId === expId);
+          const streams = await this.hub.getStream(expId);
+          if (meta && streams) this.exportTcxFromStreams(meta, streams);
+        } else if (delId && confirm('Supprimer définitivement cette séance ?')) {
+          await this.hub.deleteSession(delId);
+          await this.refreshPrepAndHub();
+        }
+      });
+
+      document.getElementById('btn-export-backup').addEventListener('click', async () => {
+        const jsonStr = await this.hub.exportAllJson();
+        if (typeof CompressionStream !== 'undefined') {
+          const blob = await new Response(new Blob([jsonStr]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+          this._downloadBlob(blob, `CyclingLab_Backup_${todayIsoDate()}.json.gz`);
+        } else {
+          this._downloadBlob(new Blob([jsonStr], { type: 'application/json' }), `CyclingLab_Backup_${todayIsoDate()}.json`);
+        }
+      });
+
+      document.getElementById('in-import-backup').addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        try {
+          const text = (file.name.endsWith('.gz') && typeof DecompressionStream !== 'undefined')
+            ? await new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).text()
+            : await file.text();
+          await this.hub.importAllJson(JSON.parse(text));
+          this.profile = await this.hub.getProfile();
+          OB.applyProfileToDom(this.profile);
+          this._syncModeButtons();
+          this._renderProfileForm();
+          await this.refreshPrepAndHub();
+          alert('Sauvegarde restaurée avec succès.');
+        } catch (err) { alert(`Erreur d'import : ${err.message}`); }
+        e.target.value = '';
+      });
+
+      // Profil : clics Matériel & Autres sports
+      document.getElementById('prof-equipment-grid').addEventListener('click', (e) => {
+        const card = e.target.closest('[data-prof-eq]');
+        if (!card) return;
+        const k = card.dataset.profEq;
+        this.profile.equipment[k] = !this.profile.equipment[k];
+        OB.applyProfileToDom(this.profile);
+        this._renderProfileForm();
+      });
+
+      document.getElementById('prof-othersports-grid').addEventListener('click', (e) => {
+        const card = e.target.closest('[data-prof-other]');
+        if (!card) return;
+        const id = card.dataset.profOther;
+        const idx = this.profile.otherSports.indexOf(id);
+        if (idx >= 0) this.profile.otherSports.splice(idx, 1);
+        else this.profile.otherSports.push(id);
+        OB.applyProfileToDom(this.profile);
+        this._renderProfileForm();
+      });
+
+      // Sauvegarde Profil
+      document.getElementById('btn-save-profile').addEventListener('click', async () => {
+        const newHrMax = parseInt(document.getElementById('prof-hr-max').value, 10) || this.profile.hrMax;
+        const newCp = parseFloat(document.getElementById('prof-cp').value) || this.profile.cp;
+        this.profile = {
+          ...this.profile,
+          onboardingDone: true,
+          firstName: document.getElementById('prof-firstname').value.trim(),
+          age: parseInt(document.getElementById('prof-age').value, 10) || 30,
+          massKg: parseFloat(document.getElementById('prof-mass').value) || 70,
+          heightCm: parseInt(document.getElementById('prof-height').value, 10) || 175,
+          sex: document.getElementById('prof-sex').value,
+          discipline: document.getElementById('prof-discipline').value,
+          sessionsPerWeek: parseInt(document.getElementById('prof-sessions').value, 10) || 4,
+          weeklyHours: parseFloat(document.getElementById('prof-hours').value) || 6,
+          hrRest: parseInt(document.getElementById('prof-hr-rest').value, 10) || 52,
+          hrMax: newHrMax,
+          hrMaxEstimated: newHrMax === this.profile.hrMax ? this.profile.hrMaxEstimated : false,
+          hrLt1: parseInt(document.getElementById('prof-hr-lt1').value, 10) || 149,
+          hrCp: parseInt(document.getElementById('prof-hr-cp').value, 10) || 171,
+          cp: newCp,
+          cpEstimated: newCp === this.profile.cp ? this.profile.cpEstimated : false,
+          wPrime: parseInt(document.getElementById('prof-wprime').value, 10) || 18000,
+          lt1: parseFloat(document.getElementById('prof-lt1').value) || Math.round(0.78 * newCp),
+          kappa: parseFloat(document.getElementById('prof-kappa').value) || 1.0
+        };
+        await this.hub.saveProfile(this.profile);
+        OB.applyProfileToDom(this.profile);
+        this._renderProfileForm();
+        await this.refreshPrepAndHub();
+        alert('Profil et matériel sauvegardés.');
+      });
+
+      // Calculateur OLS
+      document.getElementById('btn-calc-cp').addEventListener('click', () => {
+        const efforts = [1, 2, 3].map(i => ({ t: parseFloat(document.getElementById(`cal-t${i}`).value), p: parseFloat(document.getElementById(`cal-p${i}`).value) }))
+          .filter(e => Number.isFinite(e.t) && Number.isFinite(e.p));
+        const res = CE.CapacityModel.fitCriticalPower(efforts);
+        const box = document.getElementById('cal-result');
+        box.style.display = 'block';
+        if (res.accepted) {
+          this.lastCalibratedFit = res;
+          box.style.borderColor = 'var(--green)';
+          box.innerHTML = `<strong>Modèle validé :</strong> CP = <strong>${res.cp} W</strong> · W' = <strong>${res.wPrime} J</strong> (LT1 estimé : ${Math.round(0.78 * res.cp)} W · R² = ${res.r2})`;
+          document.getElementById('btn-apply-cp').disabled = false;
+        } else {
+          this.lastCalibratedFit = null;
+          box.style.borderColor = 'var(--red)';
+          box.innerHTML = `<strong>Rejeté :</strong> ${res.reason}`;
+          document.getElementById('btn-apply-cp').disabled = true;
+        }
+      });
+
+      document.getElementById('btn-apply-cp').addEventListener('click', async () => {
+        if (!this.lastCalibratedFit) return;
+        this.profile.cp = Math.round(this.lastCalibratedFit.cp);
+        this.profile.wPrime = this.lastCalibratedFit.wPrime;
+        this.profile.lt1 = Math.round(0.78 * this.profile.cp);
+        this.profile.cpEstimated = false;
+        this.profile.cpSource = 'OLS';
+        this.profile.cpHistory = [...(this.profile.cpHistory || []), { date: todayIsoDate(), cp: this.profile.cp, wPrime: this.profile.wPrime }];
+        await this.hub.saveProfile(this.profile);
+        this._renderProfileForm();
+        await this.refreshPrepAndHub();
+        alert(`Profil mis à jour : CP ${this.profile.cp} W / W' ${this.profile.wPrime} J.`);
+      });
+    }
+  };
+
+  window.addEventListener('DOMContentLoaded', () => App.init());
+})();
+</script>
+</body>
+</html>
