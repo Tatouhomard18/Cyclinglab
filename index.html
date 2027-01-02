@@ -85,6 +85,8 @@
         </div>
       </div>
 
+      <div id="calibration-journey-slot" style="margin-bottom:16px;"></div>
+      
       <div class="grid-2">
         <!-- Check-in quotidien & Score Rd -->
         <div id="tour-checkin-card" class="card">
@@ -246,6 +248,10 @@
 
       <div id="tour-live-main">
         <!-- Bandeaux dynamiques -->
+        <div id="banner-cal-cue" class="live-banner banner-lsct">
+          <span id="cal-cue-msg"></span>
+          <button type="button" class="help-trigger" data-help="cal_sim_mode" aria-label="Aide mode SIM">?</button>
+        </div>
         <div id="banner-autoreg" class="live-banner banner-autoreg">
           <span id="autoreg-msg">Ajustement ERG actif</span>
           <div class="btn-group">
@@ -635,6 +641,7 @@
         </div>
         <div class="btn-group">
           <button type="button" id="btn-relaunch-onboarding" class="btn btn-primary btn-sm">Relancer l'assistant de configuration</button>
+          <button type="button" id="btn-relaunch-calibration" class="btn btn-ghost btn-sm">Parcours Calibration</button>
           <button type="button" id="btn-relaunch-tour" class="btn btn-ghost btn-sm">Visite guidée</button>
         </div>
       </div>
