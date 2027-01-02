@@ -1088,6 +1088,24 @@
       this.lastCmdKey = key;
       this.lastCmdTime = now;
     }
+    setSimGrade(gradePercent, force = false) {
+      if (!this.connected || !this.controlPoint) return;
+      const g = Math.max(-5, Math.min(15, Number(gradePercent.toFixed(1))));
+      const key = `SIM:${g}`;
+      const now = performance.now();
+      if (!force && key === this.lastCmdKey && now - this.lastCmdTime < 4000) return;
+      if (!force && now - this.lastCmdTime < 1000) return;
+      const buf = new ArrayBuffer(7);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x11);
+      dv.setInt16(1, 0, true);
+      dv.setInt16(3, Math.round(g * 100), true);
+      dv.setUint8(5, 40);
+      dv.setUint8(6, 51);
+      this._write(new Uint8Array(buf));
+      this.lastCmdKey = key;
+      this.lastCmdTime = now;
+    }
   }
 
   class HeartRateBleClient {
